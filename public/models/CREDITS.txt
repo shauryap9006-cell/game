@@ -1,0 +1,35 @@
+# Downloaded 3D Models & Licenses (Verdantia)
+
+## Wildlife
+- `fox.glb` — Fox by Quaternius (Poly.pizza m/Bc97C66HKi) — CC0 1.0 Universal (Public Domain)
+- `stag.glb` — Stag by Quaternius (Poly.pizza m/tQdzbZ1Cmw) — CC0 1.0 Universal (Public Domain)
+- `deer.glb` — Deer by Quaternius (Poly.pizza m/T6Cs7tmMHJ) — CC0 1.0 Universal (Public Domain)
+- `stork.glb` — Animated Stork (mrdoob/three.js examples/models/gltf/Stork.glb) — MIT License
+- `parrot.glb` — Animated Parrot (mrdoob/three.js examples/models/gltf/Parrot.glb) — MIT License
+
+## Playable Hero Characters (Cape-Free)
+- `heroes/ranger.glb` — KayKit Character Pack: Adventurers — Rogue (Hooded) by Kay Lousberg — CC0 1.0 Universal
+- `heroes/mage.glb` — KayKit Character Pack: Adventurers — Mage by Kay Lousberg — CC0 1.0 Universal
+- `heroes/knight.glb` — KayKit Character Pack: Adventurers — Knight by Kay Lousberg — CC0 1.0 Universal
+- `heroes/barbarian.glb` — KayKit Character Pack: Adventurers — Barbarian by Kay Lousberg — CC0 1.0 Universal
+- `heroes/traveler.glb` — Stylized Animated Character by Quaternius (Poly.pizza m/DgOCW9ZCRJ) — CC0 1.0 Universal
+- `heroes/mascot.glb` — Animated Platformer Character by Quaternius (Poly.pizza m/kKtL4zvS3n) — CC0 1.0 Universal
+
+## Night Monsters & Enemies
+- `monsters/skeleton_warrior.glb`, `skeleton_mage.glb`, `skeleton_rogue.glb`, `skeleton_minion.glb` — KayKit Character Pack: Skeletons 1.0 by Kay Lousberg — CC0 1.0 Universal
+- `monsters/wolf.glb` — Animated Wolf by Quaternius — CC0 1.0 Universal
+- `monsters/spider.glb`, `monsters/wasp.glb` — Quaternius Easy Enemies Pack — CC0 1.0 Universal
+
+## Structures, Monuments & Crafting Stations
+- `structures/inn.glb`, `smithy.glb`, `tower.glb`, `gazebo.glb`, `well.glb`, `shrine.glb` — Quaternius / Poly.pizza — CC0 1.0 Universal
+- `structures/cottage_s1..3.glb`, `watchtower_s1..3.glb`, `temple_s1..3.glb`, `castle_keep.glb`, `crypt_shrine.glb`, `windmill_large.glb`, `smithy_s1..2.glb` — Quaternius Real Time Strategy Pack — CC0 1.0 Universal
+- `structures/smithy_s3.glb`, `campfire.glb`, `campfire_lit.glb`, `fence.glb` — Quaternius Medieval Village Pack — CC0 1.0 Universal
+- `structures/chest.glb` — Quaternius RPG Items Pack — CC0 1.0 Universal
+
+## Held Tools & Resource Pickups
+- `items/axe.glb`, `scythe.glb`, `sword.glb`, `hammer.glb` — Quaternius Medieval Weapons Pack — CC0 1.0 Universal
+- `items/staff_wand.glb` — KayKit Adventurers Mage Wand (CC0 1.0 Universal)
+- `items/torch.glb`, `wood_log.glb` — Quaternius Survival Pack — CC0 1.0 Universal
+- `items/hay_bundle.glb` — Quaternius Medieval Village Pack — CC0 1.0 Universal
+- `items/stone_chunk.glb` — Quaternius Real Time Strategy Pack — CC0 1.0 Universal
+- `items/ore_chunk.glb`, `bone_shard.glb`, `crystal.glb` — Quaternius RPG Items Pack — CC0 1.0 Universal

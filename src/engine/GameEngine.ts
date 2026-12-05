@@ -1,0 +1,1310 @@
+import type GUI from 'lil-gui';
+import * as THREE from 'three';
+import { ForestSoundscape } from '../audio/soundscape';
+import { createIdleAnimState } from '../characters/hero';
+import { CameraRig } from '../core/camera';
+import { InputFrame, InputManager } from '../core/input';
+import { CraftRecipeId, SurvivalInventory } from '../core/inventory';
+import {
+  attachPerfHarness,
+  getBenchQueryConfig,
+  installBenchRandomSeed,
+  isBenchRequested,
+} from '../bench/perfHarness';
+import { PainterlyPostPipeline } from '../core/postprocess';
+import {
+  BIOME_LABELS,
+  BlueprintKind,
+  DEFAULT_SETTINGS,
+  GameMode,
+  GameSettings,
+  HERO_OPTIONS,
+  HeldItemVisualKind,
+  HeroId,
+  HotbarSlotId,
+  HudSnapshot,
+  LoadingProgress,
+  ResourceKey,
+} from '../core/types';
+import { WindSystem } from '../core/wind';
+import { HeroController } from '../physics/controller';
+import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
+import { BrushTextureSet, createBrushTextureSet } from '../textures/brushAtlas';
+import { WORLD_LANDMARKS, sampleTerrain } from '../utils/noise';
+import { BLUEPRINT_CATALOG, BLUEPRINT_ORDER } from '../world/buildingCatalog';
+import { isNightSpawnWindow } from '../world/monsters';
+import { SkyAndLighting } from '../world/sky';
+import { WorldScene } from './worldScene';
+
+export interface GameEngineCallbacks {
+  onProgress: (progress: LoadingProgress) => void;
+  onModeChange: (mode: GameMode) => void;
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onSettingsChange: (settings: GameSettings) => void;
+  onMapOpenChange?: (open: boolean) => void;
+  onToast: (message: string) => void;
+}
+
+const FIXED_DT = 1 / 60;
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) ?? '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class GameEngine {
+  public readonly isSoftwareGl: boolean;
+  public readonly renderer: THREE.WebGLRenderer;
+  public readonly scene: THREE.Scene;
+  public readonly cameraRig: CameraRig;
+  public readonly input = new InputManager();
+  public readonly wind = new WindSystem();
+  public readonly sound = new ForestSoundscape();
+  public readonly settings: GameSettings = { ...DEFAULT_SETTINGS };
+  public readonly inventory = new SurvivalInventory();
+
+  private mode: GameMode = 'loading';
+  private readonly callbacks: GameEngineCallbacks;
+  private readonly mountEl: HTMLElement;
+  private readonly shared: SharedPainterlyUniforms;
+  private readonly world = new WorldScene();
+
+  private brushes!: BrushTextureSet;
+  private post!: PainterlyPostPipeline;
+  private controller!: HeroController;
+
+  private gui: GUI | null = null;
+  private guiLoading = false;
+  private guiVisible = false;
+  private worldReady = false;
+  private mapOpen = false;
+  private inventoryOpen = false;
+
+  private activeSlot: HotbarSlotId = 1;
+  private activeBlueprint: BlueprintKind = 'cottage';
+  private dayCount = 1;
+  private attackCooldown = 0;
+  private dodgeCooldown = 0;
+  private dodgeIframes = 0;
+
+  private frameId = 0;
+  private disposed = false;
+  private lastTimestamp = 0;
+  private simTime = 0;
+  private accumulator = 0;
+  private hudThrottleTimer = 0;
+  private autoQualityTimer = 0;
+  private smoothFps = 60;
+  private orbsCollected = 0;
+  private wasGliding = false;
+  private swimRippleTimer = 0;
+  private contextLost = false;
+  private renderSeq = 0;
+  private readonly benchMode = isBenchRequested();
+  private benchPausedTick = false;
+  private benchStartMs = 0;
+  private resetBenchSeed: (s?: number) => void = () => {};
+
+  private readonly _heroPos = new THREE.Vector3(0, 2.35, 26);
+  private readonly _heroVel = new THREE.Vector3();
+  private readonly _camDir = new THREE.Vector3();
+
+  constructor(mountEl: HTMLElement, callbacks: GameEngineCallbacks) {
+    this.mountEl = mountEl;
+    this.callbacks = callbacks;
+    this.benchStartMs = performance.now();
+    if (this.benchMode) {
+      const bcfg = getBenchQueryConfig();
+      this.resetBenchSeed = installBenchRandomSeed(bcfg.seed);
+      if (bcfg.quality) this.settings.quality = bcfg.quality;
+      if (bcfg.timeOfDay !== undefined) this.settings.timeOfDay = bcfg.timeOfDay;
+    }
+    this.isSoftwareGl = detectSoftwareWebGL();
+
+    const width = Math.max(1, mountEl.clientWidth || window.innerWidth);
+    const height = Math.max(1, mountEl.clientHeight || window.innerHeight);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.settings.shadows;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.setPixelRatio(this.computePixelRatio());
+    this.renderer.setSize(width, height);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.setAttribute('data-testid', 'game-canvas');
+    mountEl.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.fog = new THREE.FogExp2('#b4dce6', 0.0052);
+    this.cameraRig = new CameraRig(width / height);
+
+    this.shared = {
+      uTime: { value: 0 },
+      uSunDir: { value: new THREE.Vector3(0.5, 0.72, -0.45).normalize() },
+      uSunColor: { value: new THREE.Color('#fff1cc') },
+      uShadowTint: { value: new THREE.Color('#465b91') },
+      uSkyColor: { value: new THREE.Color('#8ec7f0') },
+      uFogColor: { value: new THREE.Color('#b4dce6') },
+      uSunGlowColor: { value: new THREE.Color('#ffe49e') },
+      uFogDensity: { value: 0.0052 },
+      uWindDir: { value: new THREE.Vector2(0.84, 0.54) },
+      uWindStrength: { value: 1.0 },
+      uHeroPos: { value: new THREE.Vector3(0, 2.35, 26) },
+      uNightFactor: { value: 0.0 },
+      uShimmerStrength: { value: 0.78 },
+      uShakePos: { value: new THREE.Vector3(0, -999, 0) },
+      uShakeStrength: { value: 0.0 },
+    };
+
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
+    this.renderer.domElement.addEventListener('click', this.handleCanvasClick);
+    window.addEventListener('resize', this.handleResize);
+
+    this.input.attach(this.renderer.domElement, () => {
+      this.pushHudSnapshot();
+    });
+  }
+
+  public async init(autostart: boolean): Promise<void> {
+    const yieldFrame = () => new Promise<void>((resolve) => window.setTimeout(resolve, 16));
+
+    this.callbacks.onProgress({ percent: 12, stage: 'Mixing oil-impasto brush atlases & paper grain...' });
+    await yieldFrame();
+    if (this.disposed) return;
+    this.brushes = createBrushTextureSet(this.renderer);
+
+    this.controller = new HeroController(0, 26);
+    this._heroPos.set(this.controller.state.x, this.controller.state.y, this.controller.state.z);
+    this.shared.uHeroPos.value.copy(this._heroPos);
+
+    const built = await this.world.build(
+      this.scene,
+      this.shared,
+      this.brushes,
+      this.isSoftwareGl,
+      this._heroPos,
+      this.controller.state.yaw,
+      this.settings.hero,
+      this.callbacks.onProgress,
+      () => this.disposed
+    );
+    if (!built || this.disposed) return;
+    this.worldReady = true;
+    this.syncEquippedToolVisual();
+
+    this.callbacks.onProgress({ percent: 95, stage: 'Composing Anisotropic Kuwahara filter & forest ambience...' });
+    await yieldFrame();
+    if (this.disposed) return;
+
+    const width = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
+    this.post = new PainterlyPostPipeline(
+      this.renderer,
+      this.scene,
+      this.cameraRig.camera,
+      this.brushes,
+      this.isSoftwareGl,
+      width,
+      height
+    );
+    this.applySettings(this.settings);
+
+    if (!this.isSoftwareGl) {
+      await this.renderer.compileAsync(this.scene, this.cameraRig.camera);
+    }
+
+    this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+    this.callbacks.onProgress({ percent: 100, stage: 'The canvas awakens.' });
+
+    if (this.benchMode) {
+      attachPerfHarness(
+        {
+          isSoftwareGl: this.isSoftwareGl,
+          renderer: this.renderer,
+          scene: this.scene,
+          world: this.world,
+          cameraRig: this.cameraRig,
+          controller: this.controller,
+          input: this.input,
+          sound: this.sound,
+          post: this.post,
+          inventory: this.inventory,
+          settings: this.settings,
+          engineLoadMs: performance.now() - this.benchStartMs,
+          updateSettings: (p) => this.updateSettings(p),
+          setPausedForBench: (paused) => {
+            this.benchPausedTick = paused;
+            if (!paused && !this.disposed) {
+              this.lastTimestamp = performance.now();
+              if (this.isSoftwareGl) this.afterDraw(this.tick);
+              else this.frameId = requestAnimationFrame(this.tick);
+            }
+          },
+          stepBenchFrame: (synInput) => {
+            this.mode = 'playing';
+            const polled = this.input.poll();
+            Object.assign(polled, synInput);
+            this.stepPlaying(FIXED_DT, polled);
+            if (!this.contextLost) {
+              this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
+              this.renderSeq += 1;
+              if (typeof document !== 'undefined' && this.world?.hero) {
+                document.body.dataset.heroRendered = this.world.hero.displayedHeroId;
+                document.body.dataset.renderSeq = String(this.renderSeq);
+              }
+            }
+          },
+          scheduleNextBenchFrame: (cb) => {
+            if (this.disposed) return;
+            if (this.isSoftwareGl) this.afterDraw(cb);
+            else this.frameId = requestAnimationFrame(cb);
+          },
+          setHeroPositionDirect: (x, y, z, yaw) => {
+            this.controller.state.x = x;
+            this.controller.state.y = y;
+            this.controller.state.z = z;
+            this.controller.state.vx = 0;
+            this.controller.state.vy = 0;
+            this.controller.state.vz = 0;
+            this.controller.state.yaw = yaw;
+            this._heroPos.set(x, y, z);
+            this._heroVel.set(0, 0, 0);
+            this.shared.uHeroPos.value.copy(this._heroPos);
+          },
+        },
+        this.resetBenchSeed
+      );
+    }
+
+    if (autostart) {
+      this.startGame(false);
+    } else {
+      this.setMode('title');
+    }
+
+    if (import.meta.env.DEV && typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__verdantiaPhotoView = (
+        camX: number,
+        camY: number,
+        camZ: number,
+        targetX: number,
+        targetY: number,
+        targetZ: number,
+        relativeToTerrain = true
+      ): void => {
+        if (this.mode !== 'photo') {
+          this.setMode('photo');
+        }
+        this.cameraRig.setPhotoPose(camX, camY, camZ, targetX, targetY, targetZ, relativeToTerrain);
+        this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+      };
+
+      (window as unknown as Record<string, unknown>).__verdantiaSim = {
+        setTimeOfDay: (h: number) => this.updateSettings({ timeOfDay: h, autoDayCycle: false }),
+        giveStarterPack: () => {
+          this.inventory.addResource('wood', 30);
+          this.inventory.addResource('thatch', 24);
+          this.inventory.addResource('stone', 24);
+          this.inventory.addResource('ore', 12);
+          this.inventory.addResource('crystal', 6);
+          this.inventory.addResource('bones', 8);
+          this.pushHudSnapshot();
+        },
+        selectSlot: (s: HotbarSlotId) => this.selectHotbarSlot(s),
+        selectBlueprint: (k: BlueprintKind) => this.selectBlueprint(k),
+        spawnNightMonsterNearHero: () => {
+          const forwardYaw = this.controller.state.yaw;
+          const x = this._heroPos.x - Math.sin(forwardYaw + 0.25) * 4.8;
+          const z = this._heroPos.z - Math.cos(forwardYaw + 0.25) * 4.8;
+          this.world.monsters.spawnMonster('skeleton_warrior', x, z, null);
+        },
+        getAudit: () => ({
+          hero: this.settings.hero,
+          displayedHeroId: this.world.hero.displayedHeroId,
+          heroAudit: this.world.hero.getLoadedHeroAudit(),
+          monsterAudit: this.world.monsters.getDebugAudit(),
+          activeMonsters: this.world.monsters.active.length,
+          buildings: this.world.buildings.placed.length,
+          materials: { ...this.inventory.materials },
+        }),
+      };
+    }
+
+    this.lastTimestamp = performance.now();
+    this.tick();
+  }
+
+  public startGame(requestLock = true): void {
+    this.sound.unlock();
+    this.sound.setPaused(false);
+    this.input.clearAll();
+    this.cameraRig.snapToHero(this._heroPos, this.controller.state.yaw);
+    this.setMode('playing');
+    if (requestLock) {
+      this.input.requestPointerLock();
+    }
+    this.pushHudSnapshot();
+  }
+
+  public pauseGame(): void {
+    if (this.mode !== 'playing') return;
+    if (this.mapOpen) this.toggleWorldMap(false);
+    if (this.inventoryOpen) this.toggleInventoryModal(false);
+    this.input.exitPointerLock();
+    this.input.clearAll();
+    this.sound.setPaused(true);
+    this.callbacks.onSettingsChange({ ...this.settings });
+    this.setMode('paused');
+  }
+
+  public toggleWorldMap(force?: boolean): void {
+    if (this.mode !== 'playing') return;
+    const next = force ?? !this.mapOpen;
+    if (next === this.mapOpen) return;
+    this.mapOpen = next;
+    if (this.mapOpen) {
+      this.inventoryOpen = false;
+      this.input.exitPointerLock();
+    }
+    this.input.clearAll();
+    this.callbacks.onMapOpenChange?.(this.mapOpen);
+    this.pushHudSnapshot();
+  }
+
+  public toggleInventoryModal(force?: boolean): void {
+    if (this.mode !== 'playing') return;
+    const next = force ?? !this.inventoryOpen;
+    if (next === this.inventoryOpen) return;
+    this.inventoryOpen = next;
+    if (this.inventoryOpen) {
+      this.mapOpen = false;
+      this.callbacks.onMapOpenChange?.(false);
+      this.input.exitPointerLock();
+    }
+    this.input.clearAll();
+    this.pushHudSnapshot();
+  }
+
+  public selectHotbarSlot(slot: HotbarSlotId): void {
+    this.activeSlot = slot;
+    this.attackCooldown = slot === 4 ? 0 : Math.min(this.attackCooldown, 0.08);
+    this.syncEquippedToolVisual();
+    const labels: Record<HotbarSlotId, string> = {
+      1: this.settings.hero === 'knight' ? 'Blade & Axe' : 'Woodman Axe & Blade',
+      2: 'Meadow Scythe',
+      3: this.settings.hero === 'mage' ? 'Arcane Wand Bolt' : 'Torch & Fire Bolt',
+      4: `Build Hammer (${BLUEPRINT_CATALOG[this.activeBlueprint].name})`,
+    };
+    this.callbacks.onToast(`Equipped [${slot}]: ${labels[slot]}`);
+    this.pushHudSnapshot();
+  }
+
+  public selectBlueprint(kind: BlueprintKind): void {
+    this.activeBlueprint = kind;
+    this.activeSlot = 4;
+    this.syncEquippedToolVisual();
+    this.callbacks.onToast(`Blueprint: ${BLUEPRINT_CATALOG[kind].name}`);
+    this.pushHudSnapshot();
+  }
+
+  public rotateGhost(): void {
+    this.world.buildings.ghostYawOffset += Math.PI / 6;
+    this.callbacks.onToast('Rotated building blueprint');
+  }
+
+  public useHealingTonic(): void {
+    if (this.inventory.useTonic()) {
+      this.sound.playOrbChime();
+      this.world.vfx.spawnMagicBurst(this._heroPos.x, this._heroPos.y + 1.2, this._heroPos.z, 0x6ef79a, 14, 3.6);
+      this.callbacks.onToast(`Drank Healing Tonic (+55 HP, ${this.inventory.tonics} left)`);
+      this.pushHudSnapshot();
+    } else if (this.inventory.tonics <= 0) {
+      this.callbacks.onToast('No Healing Tonics left (craft one in Bag [B]).');
+    } else {
+      this.callbacks.onToast('Health is already full!');
+    }
+  }
+
+  public craftRecipe(recipeId: CraftRecipeId): void {
+    const station = this.worldReady ? this.world.buildings.getNearestStation(this._heroPos.x, this._heroPos.z) : null;
+    const res = this.inventory.craft(recipeId, station === 'smithy');
+    if (res.ok) this.sound.playBuildHammer();
+    this.callbacks.onToast(res.message);
+    this.pushHudSnapshot();
+  }
+
+  public depositToStash(key: ResourceKey): void {
+    const moved = this.inventory.depositToStash(key, 5);
+    if (moved > 0) this.callbacks.onToast(`Stored ${moved} ${key} in Oak Chest`);
+    this.pushHudSnapshot();
+  }
+
+  public withdrawFromStash(key: ResourceKey): void {
+    const moved = this.inventory.withdrawFromStash(key, 5);
+    if (moved > 0) this.callbacks.onToast(`Withdrew ${moved} ${key} from Oak Chest`);
+    this.pushHudSnapshot();
+  }
+
+  public triggerRestAtHearth(): void {
+    if (!this.worldReady) return;
+    const station = this.world.buildings.getNearestStation(this._heroPos.x, this._heroPos.z);
+    if (station !== 'hearth' && station !== 'smithy') {
+      this.callbacks.onToast('Build a Campfire or Stage 3 Cottage Hearth nearby to Rest (R).');
+      return;
+    }
+    const isNight = isNightSpawnWindow(this.settings.timeOfDay) || this.settings.timeOfDay >= 18.0;
+    if (isNight) {
+      if (this.settings.timeOfDay >= 18.0) this.dayCount += 1;
+      this.settings.timeOfDay = 6.6;
+      this.callbacks.onToast(`Rested until Golden Dawn (Day ${this.dayCount}) · Full HP & Stamina`);
+    } else {
+      this.settings.timeOfDay = 19.6;
+      this.callbacks.onToast('Rested until Starlight Dusk · Monsters emerge in the wild!');
+    }
+    this.inventory.healFull();
+    this.sound.playLandmarkChime();
+    this.world.vfx.spawnMagicBurst(this._heroPos.x, this._heroPos.y + 1.2, this._heroPos.z, 0xffe49e, 18, 4.2);
+    this.callbacks.onSettingsChange({ ...this.settings });
+    this.pushHudSnapshot();
+  }
+
+  public resumeGame(): void {
+    if (this.mode !== 'paused') return;
+    this.sound.unlock();
+    this.sound.setPaused(false);
+    this.input.clearAll();
+    this.setMode('playing');
+  }
+
+  public returnToTitle(): void {
+    if (this.mapOpen) this.toggleWorldMap(false);
+    if (this.inventoryOpen) this.toggleInventoryModal(false);
+    this.input.exitPointerLock();
+    this.input.clearAll();
+    this.sound.setPaused(false);
+    this.setMode('title');
+  }
+
+  public resetHeroPosition(): void {
+    this.controller.resetToSpawn(0, 26);
+    this._heroPos.set(this.controller.state.x, this.controller.state.y, this.controller.state.z);
+    this.shared.uHeroPos.value.copy(this._heroPos);
+    this.world.hero.update(
+      FIXED_DT,
+      this.simTime,
+      this._heroPos,
+      0,
+      createIdleAnimState(),
+      this.shared.uNightFactor.value,
+      this._heroPos.y,
+      this.inventory.hasCharm
+    );
+    this.cameraRig.snapToHero(this._heroPos, 0);
+    this.callbacks.onToast('Returned to Sunlit Trailhead');
+  }
+
+  public togglePhotoMode(): void {
+    if (this.mode === 'playing') {
+      if (this.mapOpen) this.toggleWorldMap(false);
+      if (this.inventoryOpen) this.toggleInventoryModal(false);
+      this.input.exitPointerLock();
+      this.input.clearAll();
+      this.cameraRig.enterPhotoMode();
+      this.callbacks.onSettingsChange({ ...this.settings });
+      this.setMode('photo');
+    } else if (this.mode === 'photo') {
+      this.input.clearAll();
+      this.cameraRig.snapToHero(this._heroPos, this.controller.state.yaw);
+      this.setMode('playing');
+    }
+  }
+
+  public setPhotoFov(fov: number): void {
+    this.cameraRig.photoFov = fov;
+    if (this.mode === 'photo') {
+      this.cameraRig.camera.fov = fov;
+      this.cameraRig.camera.updateProjectionMatrix();
+    }
+  }
+
+  public capturePhotoPng(): void {
+    if (this.contextLost) return;
+    this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
+    const dataUrl = this.renderer.domElement.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = `verdantia-painting-${Date.now()}.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    this.callbacks.onToast('Saved painting PNG screenshot');
+  }
+
+  public toggleMute(): void {
+    this.updateSettings({ muted: !this.settings.muted });
+  }
+
+  public cycleHero(): void {
+    const idx = HERO_OPTIONS.findIndex((h) => h.id === this.settings.hero);
+    const next = HERO_OPTIONS[(idx + 1) % HERO_OPTIONS.length];
+    this.updateSettings({ hero: next.id });
+    this.callbacks.onToast(`Switched hero: ${next.label} (${next.subtitle})`);
+  }
+
+  public setTouchMovement(x: number, z: number, sprint: boolean): void {
+    this.input.touchMoveX = x;
+    this.input.touchMoveZ = z;
+    this.input.touchSprint = sprint;
+  }
+
+  public addTouchLook(dx: number, dy: number): void {
+    this.input.addTouchLook(dx, dy);
+  }
+
+  public triggerTouchJump(pressed: boolean): void {
+    this.input.triggerTouchJump(pressed);
+  }
+
+  public triggerTouchInteract(): void {
+    this.input.triggerTouchInteract();
+  }
+
+  public triggerTouchAttack(): void {
+    this.input.triggerTouchAttack();
+  }
+
+  public updateSettings(partial: Partial<GameSettings>): void {
+    Object.assign(this.settings, partial);
+    if (partial.quality) {
+      const preset = partial.quality;
+      this.settings.renderScale = preset === 'low' ? 0.75 : preset === 'medium' ? 0.9 : preset === 'high' ? 1.0 : 1.25;
+      this.settings.shadows = preset !== 'low';
+    }
+    this.applySettings(this.settings);
+    this.callbacks.onSettingsChange({ ...this.settings });
+  }
+
+  private syncEquippedToolVisual(): void {
+    if (!this.worldReady) return;
+    let visual: HeldItemVisualKind = 'axe';
+    if (this.activeSlot === 1) {
+      visual = this.settings.hero === 'knight' ? 'sword' : 'axe';
+    } else if (this.activeSlot === 2) {
+      visual = 'scythe';
+    } else if (this.activeSlot === 3) {
+      visual = this.settings.hero === 'mage' ? 'wand' : 'torch';
+    } else {
+      visual = 'hammer';
+    }
+    this.world.hero.setEquippedTool(visual);
+  }
+
+  private applySettings(s: GameSettings): void {
+    this.renderer.setPixelRatio(this.computePixelRatio());
+    const width = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
+    this.renderer.setSize(width, height);
+
+    if (this.worldReady) {
+      this.world.sky.setShadowsEnabled(s.shadows, this.isSoftwareGl);
+      this.world.setGrassDensity(s.quality);
+      this.world.setHeroModel(s.hero);
+      this.syncEquippedToolVisual();
+    }
+    this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
+
+    this.shared.uShimmerStrength.value = s.painterlyIntensity;
+    this.post?.setSize(width, height, this.computePixelRatio());
+    this.post?.setQuality(s.quality);
+    this.post?.setPainterlyIntensity(s.painterlyIntensity);
+    this.sound.setMuted(s.muted);
+  }
+
+  private computePixelRatio(): number {
+    if (this.isSoftwareGl) return 1;
+    const base = Math.min(window.devicePixelRatio || 1, 2);
+    return Math.max(0.75, Math.min(2.0, base * this.settings.renderScale));
+  }
+
+  private setMode(next: GameMode): void {
+    this.mode = next;
+    document.body.dataset.state = next;
+    this.callbacks.onModeChange(next);
+  }
+
+  private toggleDebugGui(): void {
+    this.guiVisible = !this.guiVisible;
+    if (!this.gui) {
+      if (this.guiVisible && !this.guiLoading) {
+        this.guiLoading = true;
+        void import('./debugGui')
+          .then(({ createAtelierDebugGui }) => {
+            this.guiLoading = false;
+            if (this.disposed) return;
+            this.gui = createAtelierDebugGui(this.settings, (partial) => this.updateSettings(partial));
+            if (this.guiVisible) this.gui.show();
+            else this.gui.hide();
+          })
+          .catch(() => {
+            this.guiLoading = false;
+          });
+      }
+      return;
+    }
+    if (this.guiVisible) this.gui.show();
+    else this.gui.hide();
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (typeof gl.fenceSync === 'function') {
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (this.disposed) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          this.frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          this.frameId = window.setTimeout(cb, 80);
+        }
+      };
+      this.frameId = window.setTimeout(poll, 5);
+    } else {
+      this.frameId = window.setTimeout(cb, 90);
+    }
+  }
+
+  private handleHeroDefeat(): void {
+    this.world.hero.triggerAction('death', 1.1);
+    this.inventory.healFull();
+    this.world.missions.resetActiveWavesOnDefeat();
+    this.world.monsters.clearAllOnRespawn();
+    const home = this.world.buildings.getLatestHomeSpawn();
+    this.controller.resetToSpawn(home.x, home.z);
+    this._heroPos.set(this.controller.state.x, this.controller.state.y, this.controller.state.z);
+    this.shared.uHeroPos.value.copy(this._heroPos);
+    if (isNightSpawnWindow(this.settings.timeOfDay)) {
+      this.dayCount += 1;
+      this.settings.timeOfDay = 6.8;
+      this.callbacks.onSettingsChange({ ...this.settings });
+    }
+    this.cameraRig.snapToHero(this._heroPos, 0);
+    this.callbacks.onToast('Defeated! Awoke safely at sanctuary with all gear & materials intact.');
+    this.pushHudSnapshot();
+  }
+
+  private tick = (): void => {
+    if (this.disposed || this.benchPausedTick) return;
+
+    const now = performance.now();
+    const rawDt = Math.max(0.001, (now - this.lastTimestamp) / 1000);
+    this.lastTimestamp = now;
+    const dt = this.benchMode ? FIXED_DT : Math.min(rawDt, 0.05);
+
+    if (!this.benchMode && !this.isSoftwareGl && this.mode === 'playing') {
+      this.smoothFps = this.smoothFps * 0.94 + (1 / rawDt) * 0.06;
+      this.autoQualityTimer += dt;
+      if (this.autoQualityTimer > 6.0) {
+        this.autoQualityTimer = 0;
+        if (this.smoothFps < 26 && this.settings.quality === 'ultra') {
+          this.updateSettings({ quality: 'high' });
+        } else if (this.smoothFps < 22 && this.settings.quality === 'high') {
+          this.updateSettings({ quality: 'medium' });
+        }
+      }
+    }
+
+    const inp = this.input.poll();
+    if (inp.debugJustPressed) this.toggleDebugGui();
+    if (inp.muteJustPressed) this.toggleMute();
+    if (inp.cycleHeroJustPressed) this.cycleHero();
+
+    if (this.mode === 'title') {
+      if (inp.startJustPressed) {
+        this.startGame(false);
+      } else {
+        this.stepTitleFlyover(dt);
+      }
+    } else if (this.mode === 'playing') {
+      if (this.inventoryOpen) {
+        if (inp.inventoryJustPressed || inp.pauseJustPressed) {
+          this.toggleInventoryModal(false);
+        } else {
+          this.simTime += dt;
+          this.world.water.update(this.simTime, this.cameraRig.camera.position);
+          this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+        }
+      } else if (this.mapOpen) {
+        if (inp.mapJustPressed || inp.pauseJustPressed) {
+          this.toggleWorldMap(false);
+        } else {
+          this.simTime += dt;
+          this.world.water.update(this.simTime, this.cameraRig.camera.position);
+          this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+        }
+      } else if (inp.inventoryJustPressed) {
+        this.toggleInventoryModal(true);
+      } else if (inp.mapJustPressed) {
+        this.toggleWorldMap(true);
+      } else if (inp.pauseJustPressed) {
+        this.pauseGame();
+      } else if (inp.photoJustPressed) {
+        this.togglePhotoMode();
+      } else {
+        this.stepPlaying(dt, inp);
+      }
+    } else if (this.mode === 'paused') {
+      if (inp.pauseJustPressed) {
+        this.resumeGame();
+      }
+    } else if (this.mode === 'photo') {
+      if (inp.photoJustPressed || inp.pauseJustPressed) {
+        this.togglePhotoMode();
+      } else {
+        this.cameraRig.updatePhotoMode(
+          dt,
+          inp.moveX,
+          inp.moveZ,
+          inp.photoUp,
+          inp.lookDeltaX,
+          inp.lookDeltaY,
+          inp.sprint
+        );
+        this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+      }
+    }
+
+    if (!this.contextLost) {
+      this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
+      this.renderSeq += 1;
+      if (typeof document !== 'undefined' && this.world?.hero) {
+        document.body.dataset.heroRendered = this.world.hero.displayedHeroId;
+        document.body.dataset.renderSeq = String(this.renderSeq);
+      }
+    }
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private stepTitleFlyover(dt: number): void {
+    this.simTime += dt;
+    this.cameraRig.updateTitleFlyover(dt, this._heroPos);
+    const res = this.world.updateSimulation(this.scene, this.shared, this.wind, this.settings, {
+      dt,
+      simTime: this.simTime,
+      dayFloat: this.dayCount + this.settings.timeOfDay / 24,
+      timeOfDay: this.settings.timeOfDay,
+      windStrength: this.settings.windStrength,
+      autoDayCycle: this.settings.autoDayCycle,
+      dayCycleRate: 0.045,
+      leafPhysics: this.settings.leafPhysics,
+      isPlaying: false,
+      heroDodging: false,
+      cameraPos: this.cameraRig.camera.position,
+      heroPos: this._heroPos,
+      heroVel: this._heroVel.set(0, 0, 0),
+      heroYaw: this.controller.state.yaw,
+      inventory: this.inventory,
+      onHeroHit: () => {},
+      onCollectPickup: () => {},
+      onMissionCompleteToast: () => {},
+      onMonsterAttackSound: () => {},
+    });
+    if (res.timeOfDayDelta > 0) {
+      this.settings.timeOfDay = (this.settings.timeOfDay + res.timeOfDayDelta) % 24;
+    }
+  }
+
+  private stepPlaying(dt: number, inp: ReturnType<InputManager['poll']>): void {
+    this.simTime += dt;
+    this.attackCooldown = Math.max(0, this.attackCooldown - dt);
+    this.dodgeCooldown = Math.max(0, this.dodgeCooldown - dt);
+    this.dodgeIframes = Math.max(0, this.dodgeIframes - dt);
+
+    const dayFloat = this.dayCount + this.settings.timeOfDay / 24;
+    const stNow = this.controller.state;
+    const inSanctuary = this.world.buildings.isPointInSanctuary(stNow.x, stNow.z, this.world.missions.purifiedSanctuaries);
+    this.inventory.stepRegen(dt, inSanctuary, stNow.isSprinting);
+
+    const pressedSlot = inp.hotbarSlotJustPressed;
+    if (pressedSlot !== 0) {
+      this.selectHotbarSlot(pressedSlot);
+    }
+    if (inp.buildPrevJustPressed || inp.buildNextJustPressed) {
+      const idx = BLUEPRINT_ORDER.indexOf(this.activeBlueprint);
+      const dir = inp.buildNextJustPressed ? 1 : -1;
+      const next = BLUEPRINT_ORDER[(idx + dir + BLUEPRINT_ORDER.length) % BLUEPRINT_ORDER.length];
+      this.selectBlueprint(next);
+    }
+    if (inp.healJustPressed) {
+      this.useHealingTonic();
+    }
+    if (inp.restJustPressed) {
+      this.triggerRestAtHearth();
+    }
+    if (this.activeSlot === 4 && inp.rotateBuildJustPressed) {
+      this.rotateGhost();
+    }
+
+    // Dodge roll i-frames
+    let allowDodge = false;
+    if (inp.crouchJustPressed && this.dodgeCooldown <= 0 && stNow.grounded && Math.hypot(inp.moveX, inp.moveZ) > 0.15) {
+      if (this.inventory.spendStamina(22)) {
+        allowDodge = true;
+        this.dodgeCooldown = 0.55;
+        this.dodgeIframes = 0.42;
+      }
+    }
+
+    // Build mode Ghost update
+    this.world.buildings.updateGhostPreview(
+      this.activeSlot === 4,
+      this.activeBlueprint,
+      this._heroPos,
+      stNow.yaw,
+      this.world.obstacles
+    );
+
+    // Primary swing / harvest / build action (Left-Click / F)
+    if (inp.attackJustPressed && this.attackCooldown <= 0) {
+      if (this.activeSlot === 4) {
+        const res = this.world.buildings.placeActiveGhost(this.activeBlueprint, this.inventory, this.world.obstacles);
+        if (res.ok) {
+          this.world.hero.triggerAction('pickup', 0.35);
+          this.sound.playBuildHammer();
+        }
+        this.callbacks.onToast(res.message);
+        this.attackCooldown = 0.32;
+        this.pushHudSnapshot();
+      } else if (this.activeSlot === 3) {
+        if (this.inventory.spendStamina(16)) {
+          this.attackCooldown = 0.44;
+          this.world.hero.triggerAction('cast', 0.42);
+          this.sound.playBoltCast();
+          const dmg = Math.round(24 * this.inventory.attackDamageMultiplier);
+          this.world.monsters.fireHeroBolt(this._heroPos, stNow.yaw, dmg);
+        } else {
+          this.callbacks.onToast('Low Stamina for Spark Bolt!');
+        }
+      } else if (this.activeSlot === 2) {
+        this.attackCooldown = 0.46;
+        this.world.hero.triggerAction('slash', 0.42);
+        this.sound.playScytheSwish();
+        const cut = this.world.harvesting.scytheGrass(stNow.x, stNow.z, stNow.yaw, dayFloat);
+        const dmg = Math.round(20 * this.inventory.attackDamageMultiplier);
+        const hits = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 3.0, dmg, true);
+        if (hits > 0) this.sound.playAxeChop();
+        else if (cut > 0) this.callbacks.onToast('Cut lush meadow grass into Thatch bundles!');
+      } else {
+        this.attackCooldown = 0.44;
+        this.world.hero.triggerAction('chop', 0.42);
+        const dmg = Math.round(32 * this.inventory.attackDamageMultiplier);
+        const hitMobs = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 2.5, dmg, false);
+        if (hitMobs > 0) {
+          this.sound.playAxeChop();
+        } else {
+          const chopPower = this.inventory.chopBonus || this.inventory.bladeTier > 0 ? 1.5 : 1.0;
+          const chopRes = this.world.harvesting.chopNearestTreeOrRock(
+            stNow.x,
+            stNow.z,
+            stNow.yaw,
+            chopPower,
+            dayFloat,
+            this.shared
+          );
+          if (chopRes.hit) {
+            this.sound.playAxeChop();
+            if (chopRes.felled) {
+              this.world.syncObstacleRadiiForFelledTrees();
+            }
+            if (chopRes.label) {
+              this.callbacks.onToast(chopRes.label);
+            }
+          } else {
+            this.sound.playScytheSwish();
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < this.world.allTrees.length; i++) {
+      if (this.world.allTrees[i].shakeCooldown > 0) {
+        this.world.allTrees[i].shakeCooldown = Math.max(0, this.world.allTrees[i].shakeCooldown - dt);
+      }
+    }
+
+    // Unified E Interact: Upgrade Building -> Monument Mission -> Chest/Smithy Station -> Tree Leaf Shake
+    const nearestTree = this.world.findNearestShakeableTree(this._heroPos.x, this._heroPos.z);
+    if (inp.interactJustPressed) {
+      if (this.world.buildings.findNearestUpgradeable(this._heroPos.x, this._heroPos.z)) {
+        const res = this.world.buildings.upgradeNearestPlot(this._heroPos.x, this._heroPos.z, this.inventory);
+        if (res.ok) {
+          this.world.hero.triggerAction('pickup', 0.38);
+          this.sound.playBuildHammer();
+        }
+        this.callbacks.onToast(res.message);
+        this.pushHudSnapshot();
+      } else {
+        const missRes = this.world.missions.interactWithMission(
+          this._heroPos.x,
+          this._heroPos.z,
+          this.inventory,
+          (mission) => {
+            if (mission.waveSpecs) {
+              this.world.monsters.spawnTrialWave(mission.id, mission.x, mission.z, mission.waveSpecs);
+            }
+          },
+          () => this.world.landmarks.villageStructures.swapStructureKind('sunstone_temple', 'temple_s3')
+        );
+        if (missRes.handled) {
+          this.world.hero.triggerAction('pickup', 0.35);
+          if (missRes.completedMission) this.sound.playLandmarkChime();
+          this.callbacks.onToast(missRes.message);
+          this.pushHudSnapshot();
+        } else {
+          const stType = this.world.buildings.getNearestStation(this._heroPos.x, this._heroPos.z);
+          if (stType === 'chest' || stType === 'smithy') {
+            this.toggleInventoryModal(true);
+          } else if (nearestTree && nearestTree.shakeCooldown <= 0) {
+            this.world.triggerTreeShake(this.shared, nearestTree);
+            this.sound.playTreeShake();
+            this.callbacks.onToast('Shook a shower of painted leaves!');
+          }
+        }
+      }
+    }
+
+    const speed = Math.hypot(this._heroVel.x, this._heroVel.z);
+    const bumpDist = nearestTree ? Math.hypot(nearestTree.x - this._heroPos.x, nearestTree.z - this._heroPos.z) : 99;
+    const sprintBumped = nearestTree && !nearestTree.felled && speed > 5.8 && bumpDist < nearestTree.radius + 0.95 && nearestTree.shakeCooldown <= 0;
+    if (sprintBumped && nearestTree) {
+      this.world.triggerTreeShake(this.shared, nearestTree);
+      this.sound.playTreeShake();
+    }
+
+    this.accumulator = Math.min(this.accumulator + dt, FIXED_DT * 4);
+    let jumpedThisFrame = false;
+    let landedThisFrame = false;
+    let jumpEdge = inp.jumpJustPressed;
+    let crouchEdge = allowDodge;
+
+    while (this.accumulator >= FIXED_DT) {
+      this.accumulator -= FIXED_DT;
+      const st = this.controller.step(
+        FIXED_DT,
+        {
+          moveX: inp.moveX,
+          moveZ: inp.moveZ,
+          cameraYaw: this.cameraRig.yaw,
+          sprint: inp.sprint,
+          jumpHeld: inp.jumpHeld,
+          jumpJustPressed: jumpEdge,
+          crouchHeld: inp.crouchHeld,
+          crouchJustPressed: crouchEdge,
+        },
+        this.world.obstacles
+      );
+      jumpEdge = false;
+      crouchEdge = false;
+
+      if (st.justJumped) jumpedThisFrame = true;
+      if (st.justLanded) landedThisFrame = true;
+
+      this._heroPos.set(st.x, st.y, st.z);
+      this._heroVel.set(st.vx, st.vy, st.vz);
+      this.world.physics.step(FIXED_DT, st.x, st.y, st.z, st.vx, st.vz);
+    }
+
+    const st = this.controller.state;
+    const horizSpeed = Math.hypot(st.vx, st.vz);
+    this._heroPos.set(st.x, st.y, st.z);
+    this._heroVel.set(st.vx, st.vy, st.vz);
+    document.body.dataset.heroX = st.x.toFixed(1);
+    document.body.dataset.heroZ = st.z.toFixed(1);
+
+    if (jumpedThisFrame) {
+      this.sound.playJump(false);
+      this.world.particles.spawnFootstepDust(st.x, st.y, st.z, 5);
+    }
+    if (st.isGliding && !this.wasGliding) {
+      this.sound.playJump(true);
+    }
+    this.wasGliding = st.isGliding;
+
+    if (landedThisFrame) {
+      this.sound.playFootstep(st.surface, true);
+      this.world.particles.spawnFootstepDust(st.x, st.y, st.z, 6);
+    }
+
+    this.cameraRig.updateGameplay(
+      dt,
+      this._heroPos,
+      horizSpeed,
+      st.isSprinting,
+      st.isGliding,
+      inp.lookDeltaX,
+      inp.lookDeltaY,
+      inp.zoomDelta,
+      this.world.allTrees
+    );
+
+    const simRes = this.world.updateSimulation(this.scene, this.shared, this.wind, this.settings, {
+      dt,
+      simTime: this.simTime,
+      dayFloat,
+      timeOfDay: this.settings.timeOfDay,
+      windStrength: this.settings.windStrength,
+      autoDayCycle: this.settings.autoDayCycle,
+      dayCycleRate: 0.072,
+      leafPhysics: this.settings.leafPhysics,
+      isPlaying: true,
+      heroDodging: this.dodgeIframes > 0 || st.rollTimer > 0,
+      cameraPos: this.cameraRig.camera.position,
+      heroPos: this._heroPos,
+      heroVel: this._heroVel,
+      heroYaw: st.yaw,
+      inUpdraft: st.inUpdraft,
+      inventory: this.inventory,
+      onHeroHit: (rawDmg) => {
+        if (this.dodgeIframes > 0) return;
+        const dmgRes = this.inventory.takeDamage(rawDmg);
+        this.sound.playPlayerHurt();
+        this.world.hero.triggerAction('hit', 0.34);
+        this.world.hero.flashHurt();
+        if (dmgRes.defeated) {
+          this.handleHeroDefeat();
+        } else {
+          this.pushHudSnapshot();
+        }
+      },
+      onCollectPickup: (kind, amount) => {
+        if (kind === 'heart') {
+          this.inventory.hp = Math.min(this.inventory.maxHp, this.inventory.hp + 25);
+          this.sound.playOrbChime();
+          this.callbacks.onToast('Collected Heart Essence (+25 HP)');
+        } else {
+          this.inventory.addResource(kind as ResourceKey, amount);
+          this.sound.playOrbChime();
+          this.world.hero.triggerAction('pickup', 0.3);
+        }
+        this.pushHudSnapshot();
+      },
+      onMissionCompleteToast: (msg) => {
+        this.sound.playLandmarkChime();
+        this.callbacks.onToast(msg);
+        this.pushHudSnapshot();
+      },
+      onMonsterAttackSound: (ranged) => {
+        if (ranged) this.sound.playBoltCast();
+        else this.sound.playAxeChop();
+      },
+      heroAnim: {
+        speed: horizSpeed,
+        vy: st.vy,
+        grounded: st.grounded,
+        isSprinting: st.isSprinting,
+        isGliding: st.isGliding,
+        isCrouching: st.isCrouching,
+        isSwimming: st.isSwimming,
+        rollTimer: st.rollTimer,
+        slopePitch: st.slopePitch,
+        slopeRoll: st.slopeRoll,
+        landSquash: st.landSquash,
+        justJumped: jumpedThisFrame,
+      },
+    });
+
+    if (simRes.timeOfDayDelta > 0) {
+      const prev = this.settings.timeOfDay;
+      const next = (prev + simRes.timeOfDayDelta) % 24;
+      if (next < prev) this.dayCount += 1;
+      this.settings.timeOfDay = next;
+    }
+    this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+
+    if (st.isSwimming) {
+      this.swimRippleTimer += dt;
+      const interval = horizSpeed > 0.8 ? 0.34 : 0.72;
+      if (this.swimRippleTimer >= interval) {
+        this.swimRippleTimer = 0;
+        this.world.vfx.spawnWaterRipple(st.x, st.z);
+        if (horizSpeed > 1.2) {
+          this.sound.playFootstep('water', st.isSprinting);
+        }
+      }
+    } else if (simRes.footstepHit && st.grounded) {
+      this.sound.playFootstep(st.surface, st.isSprinting);
+      this.world.particles.spawnFootstepDust(st.x, st.y, st.z, st.isSprinting ? 3 : 2);
+      if (st.surface === 'water') {
+        this.world.vfx.spawnWaterRipple(st.x, st.z);
+      }
+    }
+
+    this.orbsCollected = simRes.orbsCollected;
+    if (simRes.newlyDiscoveredLandmarkName) {
+      this.sound.playLandmarkChime();
+      this.callbacks.onToast(`Discovered: ${simRes.newlyDiscoveredLandmarkName}`);
+      this.pushHudSnapshot();
+    }
+    if (simRes.newlyCollectedOrb) {
+      this.inventory.awardSunDewOrb();
+      this.sound.playOrbChime();
+      this.world.vfx.spawnMagicBurst(
+        simRes.newlyCollectedOrb.position.x,
+        simRes.newlyCollectedOrb.position.y,
+        simRes.newlyCollectedOrb.position.z,
+        0xffe478,
+        22,
+        4.8
+      );
+      const total = this.world.landmarks.orbs.length;
+      this.callbacks.onToast(`Sun-Dew Orb (${this.orbsCollected}/${total}): +1 Sun-Crystal, +5 Max HP/Stam`);
+      this.pushHudSnapshot();
+    }
+
+    this.sound.update(dt, this.wind.currentStrength, this.shared.uNightFactor.value, st.x, st.z);
+
+    this.hudThrottleTimer += dt;
+    if (this.hudThrottleTimer >= 0.1) {
+      this.hudThrottleTimer = 0;
+      this.pushHudSnapshot();
+    }
+  }
+
+  private pushHudSnapshot(): void {
+    if (!this.worldReady) return;
+    const st = this.controller.state;
+    const sample = sampleTerrain(st.x, st.z);
+    const biome = sample.biome.dominant;
+
+    this.cameraRig.camera.getWorldDirection(this._camDir);
+    const rad = Math.atan2(this._camDir.x, -this._camDir.z);
+    const headingDeg = ((rad * 180) / Math.PI + 360) % 360;
+
+    document.body.dataset.heroX = st.x.toFixed(1);
+    document.body.dataset.heroZ = st.z.toFixed(1);
+    document.body.dataset.orbs = `${this.orbsCollected}/${this.world.landmarks.orbs.length}`;
+
+    const inSanctuary = this.world.buildings.isPointInSanctuary(st.x, st.z, this.world.missions.purifiedSanctuaries);
+    const nearStation = this.world.buildings.getNearestStation(st.x, st.z);
+
+    this.callbacks.onHudUpdate({
+      headingDeg,
+      timeOfDay: this.settings.timeOfDay,
+      timeLabel: SkyAndLighting.formatTimeLabel(this.settings.timeOfDay),
+      dayCount: this.dayCount,
+      isNight: isNightSpawnWindow(this.settings.timeOfDay),
+      biome,
+      biomeLabel: BIOME_LABELS[biome],
+      orbsCollected: this.orbsCollected,
+      orbsTotal: this.world.landmarks.orbs.length,
+      discoveredLandmarks: [...this.world.discoveredLandmarks],
+      totalLandmarks: WORLD_LANDMARKS.length,
+      isGliding: st.isGliding,
+      isCrouching: st.isCrouching,
+      inUpdraft: st.inUpdraft,
+      nearbyPrompt: this.world.getNearbyPrompt(st.x, st.z),
+      pointerLocked: this.input.pointerLocked,
+      heroX: st.x,
+      heroZ: st.z,
+      heroSpeed: Math.hypot(st.vx, st.vz),
+      hp: Math.round(this.inventory.hp),
+      maxHp: this.inventory.maxHp,
+      stamina: Math.round(this.inventory.stamina),
+      maxStamina: this.inventory.maxStamina,
+      inSanctuary,
+      activeSlot: this.activeSlot,
+      activeBlueprint: this.activeBlueprint,
+      materials: { ...this.inventory.materials },
+      stash: { ...this.inventory.stash },
+      tonics: this.inventory.tonics,
+      bladeTier: this.inventory.bladeTier,
+      armorTier: this.inventory.armorTier,
+      hasCharm: this.inventory.hasCharm,
+      missions: this.world.missions.getHudMissions(),
+      activeMissionText: this.world.missions.getPromptForHero(st.x, st.z),
+      activeWaveText: this.world.missions.getActiveWaveText(),
+      nearbyMonsters: this.world.monsters.active.filter((m) => !m.isDying).length,
+      playerStructures: this.world.buildings.getHudSummaries(),
+      nearStation,
+      inventoryOpen: this.inventoryOpen,
+    });
+  }
+
+  private handleCanvasClick = (): void => {
+    if (this.mode === 'playing' && !this.inventoryOpen && !this.mapOpen) {
+      this.sound.unlock();
+      if (!this.input.pointerLocked) {
+        this.input.requestPointerLock();
+      }
+    }
+  };
+
+  private handleResize = (): void => {
+    const width = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
+    const pr = this.computePixelRatio();
+    this.cameraRig.setAspect(width / height);
+    this.renderer.setPixelRatio(pr);
+    this.renderer.setSize(width, height);
+    this.post?.setSize(width, height, pr);
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+  };
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    this.renderer.domElement.removeEventListener('click', this.handleCanvasClick);
+
+    this.input.detach();
+    this.sound.dispose();
+    this.gui?.destroy();
+    this.post?.dispose();
+    this.world.dispose();
+    this.brushes?.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode === this.mountEl) {
+      this.mountEl.removeChild(this.renderer.domElement);
+    }
+  }
+}
