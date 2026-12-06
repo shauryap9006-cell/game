@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { HeldItemVisualKind, HeroId } from '../core/types';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { createConfiguredGltfLoader } from '../utils/gltfLoader';
 
 export type HeroGltfAnimKey =
@@ -219,7 +220,15 @@ function configureHeroHierarchy(
     if (!isObjectAndAncestorsVisible(mesh)) return;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      mesh.geometry?.computeBoundingSphere();
+      if (mesh.geometry?.boundingSphere) {
+        mesh.geometry.boundingSphere.radius *= 1.45;
+      }
+      mesh.frustumCulled = true;
+    } else {
+      mesh.frustumCulled = false;
+    }
     outMeshes.push(mesh);
     if (mesh.geometry) bag.add(mesh.geometry);
 

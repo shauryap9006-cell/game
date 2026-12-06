@@ -18,9 +18,23 @@ varying vec2 vUv;
 varying vec3 vInstanceColor;
 varying vec3 vLocalPos;
 
+#ifdef USE_VERTEX_ACCENT
+attribute vec3 aBaseColor;
+attribute vec4 aAccentRim;
+varying vec3 vVertBaseColor;
+varying vec3 vVertAccentColor;
+varying float vVertRimStrength;
+#endif
+
 void main() {
   vUv = uv;
   vLocalPos = position;
+
+  #ifdef USE_VERTEX_ACCENT
+    vVertBaseColor = aBaseColor;
+    vVertAccentColor = aAccentRim.rgb;
+    vVertRimStrength = aAccentRim.a;
+  #endif
 
   #ifdef USE_INSTANCING_COLOR
     vInstanceColor = instanceColor;
@@ -121,6 +135,12 @@ varying vec2 vUv;
 varying vec3 vInstanceColor;
 varying vec3 vLocalPos;
 
+#ifdef USE_VERTEX_ACCENT
+varying vec3 vVertBaseColor;
+varying vec3 vVertAccentColor;
+varying float vVertRimStrength;
+#endif
+
 ${PAINTERLY_COMMON_GLSL}
 
 vec3 sampleTriplanar(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
@@ -151,7 +171,17 @@ void main() {
   float strokeTone = brush.g;
   float strokeRidge = brush.b;
 
-  vec3 albedo = mix(uBaseColor, uAccentColor, smoothstep(0.24, 0.78, strokeTone)) * vInstanceColor;
+  #ifdef USE_VERTEX_ACCENT
+    vec3 matBaseColor = vVertBaseColor;
+    vec3 matAccentColor = vVertAccentColor;
+    float matRimStrength = vVertRimStrength;
+  #else
+    vec3 matBaseColor = uBaseColor;
+    vec3 matAccentColor = uAccentColor;
+    float matRimStrength = uRimStrength;
+  #endif
+
+  vec3 albedo = mix(matBaseColor, matAccentColor, smoothstep(0.24, 0.78, strokeTone)) * vInstanceColor;
   albedo = shiftHueValue(albedo, (strokeTone - 0.5) * uColorJitter, (strokeHeight - 0.5) * uColorJitter * 1.15);
 
   // Smooth tangent-space triplanar central differences (zero 2x2 hardware dFdx/dFdy quad noise)
@@ -176,7 +206,7 @@ void main() {
     uSunGlowColor,
     strokeHeight,
     strokeRidge,
-    uRimStrength,
+    matRimStrength,
     mix(0.84, 1.0, cloudSun)
   );
 

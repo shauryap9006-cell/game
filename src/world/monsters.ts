@@ -286,7 +286,15 @@ export class MonsterManager {
       if (!m.isMesh) return;
       m.castShadow = true;
       m.receiveShadow = true;
-      m.frustumCulled = false;
+      if (PERF_FLAGS.opt_draw_batching_culling) {
+        m.geometry?.computeBoundingSphere();
+        if (m.geometry?.boundingSphere) {
+          m.geometry.boundingSphere.radius *= 1.45;
+        }
+        m.frustumCulled = true;
+      } else {
+        m.frustumCulled = false;
+      }
       meshes.push(m);
       const origMats = Array.isArray(m.material) ? m.material : [m.material];
       const cloned: THREE.Material[] = [];

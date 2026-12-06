@@ -362,6 +362,10 @@ export class VillageStructuresManager {
     void this.loadAll(group, shared, brushes, bag, addHalo, allSites);
   }
 
+  public getMountNodes(): Iterable<THREE.Group> {
+    return this.structureMounts.values();
+  }
+
   private async loadAll(
     group: THREE.Group,
     shared: SharedPainterlyUniforms,

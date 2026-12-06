@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { BiomeId } from '../core/types';
 import { createConfiguredGltfLoader } from '../utils/gltfLoader';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
@@ -7,6 +8,7 @@ import { createInkOutlineMaterial, createPainterlySurfaceMaterial } from '../sha
 import { BrushTextureSet } from '../textures/brushAtlas';
 import { WATER_LEVEL, getTerrainHeight } from '../utils/noise';
 import { SeededRandom, clamp, damp, wrapAngle } from '../utils/random';
+import { consolidatePivotWithVertexAccent, consolidateStaticMeshesByMaterial } from './batchUtils';
 import { AnimalBrainState, AnimalSpecies, WORLD_WILDLIFE_PLACEMENTS, stepAnimalBrain } from './animalBrain';
 import {
   MammalBuildPalette,
@@ -1075,10 +1077,52 @@ export class WoodlandAnimals {
       this.group.add(bird.root);
     }
 
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      this.consolidateProceduralAnimalPivots();
+    }
+
     scene.add(this.group);
 
     if (typeof window !== 'undefined') {
       void this.loadExternalWildlifeModels();
+    }
+  }
+
+  private consolidateProceduralAnimalPivots(): void {
+    const mergePivotSet = (pivots: Array<THREE.Object3D | undefined>): void => {
+      const skip = new Set<THREE.Object3D>();
+      for (const p of pivots) {
+        if (p) skip.add(p);
+      }
+      for (const p of pivots) {
+        if (!p) continue;
+        // Temporarily un-skip only `p` while keeping its descendant child pivots skipped
+        skip.delete(p);
+        consolidateStaticMeshesByMaterial(p, skip, this.bag, 0);
+        consolidatePivotWithVertexAccent(p, skip, this.bag);
+        skip.add(p);
+      }
+    };
+
+    for (let i = 0; i < this.actors.length; i++) {
+      const act = this.actors[i];
+      if (act.brain.species === 'fox' || act.brain.species === 'deer') continue;
+      const pivots: Array<THREE.Object3D | undefined> = [
+        act.body,
+        act.head,
+        act.earL,
+        act.earR,
+        act.tail,
+        act.wingL,
+        act.wingR,
+      ];
+      if (act.legs) pivots.push(...act.legs);
+      mergePivotSet(pivots);
+    }
+
+    for (let i = 0; i < this.songbirds.length; i++) {
+      const sb = this.songbirds[i];
+      mergePivotSet([sb.body, sb.head, sb.wingL, sb.wingR, sb.tail, ...sb.legs]);
     }
   }
 
@@ -1108,7 +1152,11 @@ export class WoodlandAnimals {
             : null;
       if (!tpl) continue;
       const inst = instantiateGltfAnimal(tpl, !!act.preferEatingIdle, act.brain.phase);
-      act.body.visible = false;
+      if (PERF_FLAGS.opt_draw_batching_culling) {
+        act.root.remove(act.body);
+      } else {
+        act.body.visible = false;
+      }
       act.root.add(inst.mount);
       act.gltfRig = inst;
     }

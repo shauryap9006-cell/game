@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { FOLIAGE_FRAGMENT_SHADER, FOLIAGE_VERTEX_SHADER } from '../shaders/foliage.glsl';
 
@@ -386,7 +387,7 @@ export function createCanopyCloudInstancedMesh(
   const leafDepths = new Float32Array(total);
   const phases = new Float32Array(total);
   const inst = new THREE.InstancedMesh(cardGeo, material, total);
-  inst.frustumCulled = false;
+  inst.frustumCulled = PERF_FLAGS.opt_draw_batching_culling;
 
   const dummy = new THREE.Object3D();
   for (let i = 0; i < total; i++) {
@@ -410,6 +411,11 @@ export function createCanopyCloudInstancedMesh(
   cardGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phases, 1));
   inst.instanceMatrix.needsUpdate = true;
   if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  if (PERF_FLAGS.opt_draw_batching_culling) {
+    inst.computeBoundingSphere();
+    if (inst.boundingSphere) inst.boundingSphere.radius += 3.5;
+    inst.matrixAutoUpdate = false;
+  }
   return inst;
 }
 

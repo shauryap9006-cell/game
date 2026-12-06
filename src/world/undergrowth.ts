@@ -18,6 +18,7 @@ import {
 } from '../utils/noise';
 import { SeededRandom } from '../utils/random';
 import type { WorkerChunkRequest, WorkerChunkResponse } from '../workers/undergrowthWorker';
+import { splitInstancedMeshBySector } from './batchUtils';
 import {
   FlowerSpecies,
   buildFlowerChunkArrays,
@@ -1709,11 +1710,21 @@ export class ForestUndergrowth {
     leafInst.instanceMatrix.needsUpdate = true;
     if (leafInst.instanceColor) leafInst.instanceColor.needsUpdate = true;
     if (stemInst.instanceColor) stemInst.instanceColor.needsUpdate = true;
-    stemInst.frustumCulled = true;
-    leafInst.frustumCulled = true;
-    stemInst.computeBoundingSphere();
-    leafInst.computeBoundingSphere();
-    this.group.add(stemInst, leafInst);
+    this.addInstancedGroup([stemInst, leafInst], 190, 2.2);
+  }
+
+  private addInstancedGroup(insts: THREE.InstancedMesh[], cellSize: number, pad = 2.5): void {
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      for (let i = 0; i < insts.length; i++) {
+        splitInstancedMeshBySector(this.group, insts[i], this.bag, cellSize, pad);
+      }
+    } else {
+      for (let i = 0; i < insts.length; i++) {
+        insts[i].frustumCulled = true;
+        insts[i].computeBoundingSphere();
+        this.group.add(insts[i]);
+      }
+    }
   }
 
   private buildShoreCattails(rng: SeededRandom, shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
@@ -1830,11 +1841,7 @@ export class ForestUndergrowth {
     headInst.count = count;
     stalkInst.instanceMatrix.needsUpdate = true;
     headInst.instanceMatrix.needsUpdate = true;
-    stalkInst.frustumCulled = true;
-    headInst.frustumCulled = true;
-    stalkInst.computeBoundingSphere();
-    headInst.computeBoundingSphere();
-    this.group.add(stalkInst, headInst);
+    this.addInstancedGroup([stalkInst, headInst], 0, 2.5);
   }
 
   private buildBushes(rng: SeededRandom, shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
@@ -1960,9 +1967,7 @@ export class ForestUndergrowth {
     woodInst.instanceMatrix.needsUpdate = true;
     leafInst.instanceMatrix.needsUpdate = true;
     if (leafInst.instanceColor) leafInst.instanceColor.needsUpdate = true;
-    woodInst.computeBoundingSphere();
-    leafInst.computeBoundingSphere();
-    this.group.add(woodInst, leafInst);
+    this.addInstancedGroup([woodInst, leafInst], 190, 2.8);
   }
 
   private buildRocksAndStumps(rng: SeededRandom, shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
@@ -2084,9 +2089,7 @@ export class ForestUndergrowth {
     rockMossInst.instanceMatrix.needsUpdate = true;
     if (rockInst.instanceColor) rockInst.instanceColor.needsUpdate = true;
     if (rockMossInst.instanceColor) rockMossInst.instanceColor.needsUpdate = true;
-    rockInst.computeBoundingSphere();
-    rockMossInst.computeBoundingSphere();
-    this.group.add(rockInst, rockMossInst);
+    this.addInstancedGroup([rockInst, rockMossInst], 190, 3.5);
 
     // 2. Hollow growth-ringed woodland stumps with root claws + tiered bracket fungi
     const stumpBarkParts: THREE.BufferGeometry[] = [
@@ -2211,10 +2214,7 @@ export class ForestUndergrowth {
     stumpBarkInst.instanceMatrix.needsUpdate = true;
     stumpHeartInst.instanceMatrix.needsUpdate = true;
     stumpFungiInst.instanceMatrix.needsUpdate = true;
-    stumpBarkInst.computeBoundingSphere();
-    stumpHeartInst.computeBoundingSphere();
-    stumpFungiInst.computeBoundingSphere();
-    this.group.add(stumpBarkInst, stumpHeartInst, stumpFungiInst);
+    this.addInstancedGroup([stumpBarkInst, stumpHeartInst, stumpFungiInst], 0, 2.5);
   }
 
   private buildGlowingMushrooms(rng: SeededRandom, shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
@@ -2397,13 +2397,7 @@ export class ForestUndergrowth {
     capInst.instanceMatrix.needsUpdate = true;
     mossInst.instanceMatrix.needsUpdate = true;
     if (capInst.instanceColor) capInst.instanceColor.needsUpdate = true;
-    stalkInst.frustumCulled = true;
-    capInst.frustumCulled = true;
-    mossInst.frustumCulled = true;
-    stalkInst.computeBoundingSphere();
-    capInst.computeBoundingSphere();
-    mossInst.computeBoundingSphere();
-    this.group.add(stalkInst, capInst, mossInst);
+    this.addInstancedGroup([stalkInst, capInst, mossInst], 190, 2.0);
   }
 
   private buildCottageAndMeadowProps(rng: SeededRandom, shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
@@ -2754,10 +2748,7 @@ export class ForestUndergrowth {
     pStemInst.instanceMatrix.needsUpdate = true;
     pVineInst.instanceMatrix.needsUpdate = true;
     if (pBodyInst.instanceColor) pBodyInst.instanceColor.needsUpdate = true;
-    pBodyInst.computeBoundingSphere();
-    pStemInst.computeBoundingSphere();
-    pVineInst.computeBoundingSphere();
-    this.group.add(pBodyInst, pStemInst, pVineInst);
+    this.addInstancedGroup([pBodyInst, pStemInst, pVineInst], 0, 2.0);
 
     const supplyHubs: Array<[number, number, number, number]> = [
       [-210, 175, 6.4, 15.0], // Lavender Cottage yard
@@ -2801,9 +2792,7 @@ export class ForestUndergrowth {
     bWoodInst.instanceMatrix.needsUpdate = true;
     bIronInst.instanceMatrix.needsUpdate = true;
     if (bWoodInst.instanceColor) bWoodInst.instanceColor.needsUpdate = true;
-    bWoodInst.computeBoundingSphere();
-    bIronInst.computeBoundingSphere();
-    this.group.add(bWoodInst, bIronInst);
+    this.addInstancedGroup([bWoodInst, bIronInst], 0, 2.0);
 
     let cCount = 0;
     for (let tries = 0; tries < 1400 && cCount < maxCrates; tries++) {
@@ -2836,10 +2825,7 @@ export class ForestUndergrowth {
     cSlatInst.instanceMatrix.needsUpdate = true;
     cIronInst.instanceMatrix.needsUpdate = true;
     if (cSlatInst.instanceColor) cSlatInst.instanceColor.needsUpdate = true;
-    cFrameInst.computeBoundingSphere();
-    cSlatInst.computeBoundingSphere();
-    cIronInst.computeBoundingSphere();
-    this.group.add(cFrameInst, cSlatInst, cIronInst);
+    this.addInstancedGroup([cFrameInst, cSlatInst, cIronInst], 0, 2.0);
   }
 
   private buildGodRays(shared: SharedPainterlyUniforms): THREE.ShaderMaterial {
