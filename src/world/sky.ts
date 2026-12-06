@@ -200,14 +200,19 @@ export class SkyAndLighting {
         uNightFactor: shared.uNightFactor,
         uWindDir: shared.uWindDir,
       },
+      defines: PERF_FLAGS.opt_framegraph_post ? { USE_EARLY_Z_SKY: '' } : undefined,
       vertexShader: SKY_VERTEX_SHADER,
       fragmentShader: SKY_FRAGMENT_SHADER,
       side: THREE.BackSide,
       depthWrite: false,
+      depthFunc: THREE.LessEqualDepth,
     });
 
     this.skyMesh = new THREE.Mesh(skyGeo, this.skyMat);
     this.skyMesh.frustumCulled = false;
+    if (PERF_FLAGS.opt_framegraph_post) {
+      this.skyMesh.renderOrder = 10;
+    }
     scene.add(this.skyMesh);
   }
 

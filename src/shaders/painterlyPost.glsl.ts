@@ -105,34 +105,48 @@ export const PainterlyPostShader = {
 
       const float invN = 1.0 / 9.0;
 
-      for (int j = -2; j <= 0; j++) {
-        for (int i = -2; i <= 0; i++) {
-          vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
-          vec3 tc = c / (1.0 + max(0.0, luma(c)));
-          m0 += c; sq0 += tc * tc;
+      #ifdef USE_OPTIMIZED_KUWAHARA
+        for (int j = -2; j <= 2; j++) {
+          for (int i = -2; i <= 2; i++) {
+            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 tc = c / (1.0 + max(0.0, luma(c)));
+            vec3 tc2 = tc * tc;
+            if (i <= 0 && j <= 0) { m0 += c; sq0 += tc2; }
+            if (i >= 0 && j <= 0) { m1 += c; sq1 += tc2; }
+            if (i >= 0 && j >= 0) { m2 += c; sq2 += tc2; }
+            if (i <= 0 && j >= 0) { m3 += c; sq3 += tc2; }
+          }
         }
-      }
-      for (int j = -2; j <= 0; j++) {
-        for (int i = 0; i <= 2; i++) {
-          vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
-          vec3 tc = c / (1.0 + max(0.0, luma(c)));
-          m1 += c; sq1 += tc * tc;
+      #else
+        for (int j = -2; j <= 0; j++) {
+          for (int i = -2; i <= 0; i++) {
+            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 tc = c / (1.0 + max(0.0, luma(c)));
+            m0 += c; sq0 += tc * tc;
+          }
         }
-      }
-      for (int j = 0; j <= 2; j++) {
-        for (int i = 0; i <= 2; i++) {
-          vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
-          vec3 tc = c / (1.0 + max(0.0, luma(c)));
-          m2 += c; sq2 += tc * tc;
+        for (int j = -2; j <= 0; j++) {
+          for (int i = 0; i <= 2; i++) {
+            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 tc = c / (1.0 + max(0.0, luma(c)));
+            m1 += c; sq1 += tc * tc;
+          }
         }
-      }
-      for (int j = 0; j <= 2; j++) {
-        for (int i = -2; i <= 0; i++) {
-          vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
-          vec3 tc = c / (1.0 + max(0.0, luma(c)));
-          m3 += c; sq3 += tc * tc;
+        for (int j = 0; j <= 2; j++) {
+          for (int i = 0; i <= 2; i++) {
+            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 tc = c / (1.0 + max(0.0, luma(c)));
+            m2 += c; sq2 += tc * tc;
+          }
         }
-      }
+        for (int j = 0; j <= 2; j++) {
+          for (int i = -2; i <= 0; i++) {
+            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 tc = c / (1.0 + max(0.0, luma(c)));
+            m3 += c; sq3 += tc * tc;
+          }
+        }
+      #endif
 
       m0 *= invN; vec3 tm0 = m0 / (1.0 + max(0.0, luma(m0))); vec3 s0 = abs(sq0 * invN - tm0 * tm0);
       m1 *= invN; vec3 tm1 = m1 / (1.0 + max(0.0, luma(m1))); vec3 s1 = abs(sq1 * invN - tm1 * tm1);
