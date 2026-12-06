@@ -1940,6 +1940,7 @@ export class ForestLandmarks {
   }
 
   public dispose(): void {
+    this.villageStructures.dispose();
     this.bag.dispose();
   }
 }

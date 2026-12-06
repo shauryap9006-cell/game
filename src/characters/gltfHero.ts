@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { HeldItemVisualKind, HeroId } from '../core/types';
 import { PERF_FLAGS } from '../core/perfFlags';
-import { createConfiguredGltfLoader, disposeObjectGpuResources, loadSharedGltf } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 
 export type HeroGltfAnimKey =
   | 'idle'
@@ -230,7 +230,7 @@ function configureHeroHierarchy(
       mesh.frustumCulled = false;
     }
     outMeshes.push(mesh);
-    if (mesh.geometry) bag.add(mesh.geometry);
+    if (mesh.geometry && !mesh.geometry.userData?.sharedCached) bag.add(mesh.geometry);
 
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const clonedMats: THREE.Material[] = [];
@@ -303,7 +303,10 @@ function getToolTemplate(kind: HeldItemVisualKind): Promise<THREE.Object3D> {
         m.castShadow = true;
         m.receiveShadow = false;
         const mats = Array.isArray(m.material) ? m.material : [m.material];
-        for (const mat of mats) {
+        const clonedMats: THREE.Material[] = [];
+        for (const orig of mats) {
+          if (!orig) continue;
+          const mat = orig.clone();
           if (mat instanceof THREE.MeshStandardMaterial) {
             mat.metalness = Math.min(mat.metalness, 0.15);
             mat.roughness = Math.max(mat.roughness, 0.72);
@@ -312,6 +315,12 @@ function getToolTemplate(kind: HeldItemVisualKind): Promise<THREE.Object3D> {
               mat.emissiveIntensity = 0.45;
             }
           }
+          clonedMats.push(mat);
+        }
+        if (Array.isArray(m.material)) {
+          m.material = clonedMats;
+        } else if (clonedMats[0]) {
+          m.material = clonedMats[0];
         }
       });
       return wrapper;
@@ -344,11 +353,8 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     if (PERF_FLAGS.opt_ktx2_asset_cache && heroLruOrder.length > MAX_CACHED_HERO_TEMPLATES) {
       const oldest = heroLruOrder.shift();
       if (oldest && oldest !== heroId) {
-        const evictedPromise = templateCache.get(oldest);
+        // Evict normalized wrapper reference without disposing shared GLTF GPU buffers still used by active rigs
         templateCache.delete(oldest);
-        if (evictedPromise) {
-          void evictedPromise.then((t) => disposeObjectGpuResources(t.scene));
-        }
       }
     }
   };

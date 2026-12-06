@@ -85,6 +85,22 @@ export function createConfiguredGltfLoader(): GLTFLoader {
   return new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 }
 
+function markObjectResourcesShared(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry) {
+      mesh.geometry.userData.sharedCached = true;
+    }
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      if (mat) {
+        mat.userData.sharedCached = true;
+      }
+    }
+  });
+}
+
 /**
  * Loads a GLB once via canonical URL aliasing, deduplicating embedded GPU textures across
  * models and cloning scene graphs safely per caller.
@@ -100,6 +116,7 @@ export function loadSharedGltf(url: string, loader?: GLTFLoader): Promise<GLTF> 
     const gl = loader ?? createConfiguredGltfLoader();
     pending = gl.loadAsync(canonical).then((gltf) => {
       deduplicateGltfTextures(gltf.scene);
+      markObjectResourcesShared(gltf.scene);
       return gltf;
     });
     sharedGltfPromises.set(canonical, pending);
@@ -114,10 +131,12 @@ export function disposeObjectGpuResources(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh) return;
-    mesh.geometry?.dispose();
+    if (mesh.geometry && !mesh.geometry.userData?.sharedCached) {
+      mesh.geometry.dispose();
+    }
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const mat of mats) {
-      if (!mat) continue;
+      if (!mat || mat.userData?.sharedCached) continue;
       const m = mat as unknown as Record<string, unknown>;
       for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap']) {
         const tex = m[k] as THREE.Texture | undefined;

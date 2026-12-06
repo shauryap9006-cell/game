@@ -51,6 +51,8 @@ export class BuildingWorldManager {
 
   private readonly bag = new DisposableBag();
   private readonly templates = new Map<string, THREE.Object3D>();
+  private readonly pendingLoads = new Map<string, Promise<void>>();
+  private disposed = false;
   private readonly ghostGroup = new THREE.Group();
   private readonly ghostValidMat: THREE.MeshBasicMaterial;
   private readonly ghostInvalidMat: THREE.MeshBasicMaterial;
@@ -116,28 +118,54 @@ export class BuildingWorldManager {
     }
   }
 
-  private async loadTemplateKey(loader: ReturnType<typeof createConfiguredGltfLoader>, key: string, url: string): Promise<void> {
-    if (this.templates.has(key)) return;
-    try {
-      const gltf = PERF_FLAGS.opt_ktx2_asset_cache
-        ? await loadSharedGltf(url, loader)
-        : await loader.loadAsync(url);
-      const root = gltf.scene;
-      const kind = key.split('_')[0] as BlueprintKind;
-      const def = BLUEPRINT_CATALOG[kind];
-      const box = new THREE.Box3().setFromObject(root);
-      const size = box.getSize(new THREE.Vector3());
-      const center = box.getCenter(new THREE.Vector3());
-      const scale = def.targetSize / Math.max(0.001, size[def.sizeAxis]);
-      const holder = new THREE.Group();
-      holder.scale.setScalar(scale);
-      holder.position.set(-center.x * scale, -box.min.y * scale - 0.08, -center.z * scale);
-      holder.add(root);
-      tuneStructureMaterials(holder, this.shared, this.brushes, this.bag, []);
-      this.templates.set(key, holder);
-    } catch (err) {
-      console.warn(`Failed loading building ${key}:`, err);
-    }
+  private loadTemplateKey(loader: ReturnType<typeof createConfiguredGltfLoader>, key: string, url: string): Promise<void> {
+    if (this.templates.has(key)) return Promise.resolve();
+    const existing = this.pendingLoads.get(key);
+    if (existing) return existing;
+
+    const p = (PERF_FLAGS.opt_ktx2_asset_cache ? loadSharedGltf(url, loader) : loader.loadAsync(url))
+      .then((gltf) => {
+        if (this.disposed) return;
+        const root = gltf.scene;
+        const [kindStr, stageStr] = key.split('_');
+        const kind = kindStr as BlueprintKind;
+        const stage = Number(stageStr);
+        const def = BLUEPRINT_CATALOG[kind];
+        const box = new THREE.Box3().setFromObject(root);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const scale = def.targetSize / Math.max(0.001, size[def.sizeAxis]);
+        const holder = new THREE.Group();
+        holder.scale.setScalar(scale);
+        holder.position.set(-center.x * scale, -box.min.y * scale - 0.08, -center.z * scale);
+        holder.add(root);
+        tuneStructureMaterials(holder, this.shared, this.brushes, this.bag, []);
+        this.templates.set(key, holder);
+
+        // If any placed structure was upgraded to this stage before the lazy GLB finished, upgrade its visual immediately.
+        for (const entry of this.placed) {
+          if (entry.record.kind === kind && entry.record.stage === stage) {
+            for (let i = entry.mount.children.length - 1; i >= 0; i--) {
+              const ch = entry.mount.children[i];
+              if (ch !== entry.light) entry.mount.remove(ch);
+            }
+            const nextVis = this.createVisualForStage(kind, stage);
+            entry.mount.add(nextVis.visual);
+            entry.flameMesh = nextVis.flameMesh;
+          }
+        }
+        if (this.ghostGroup.visible && this.ghostCurrentKind === kind) {
+          this.ghostCurrentKind = null;
+        }
+      })
+      .catch((err) => {
+        console.warn(`Failed loading building ${key}:`, err);
+      })
+      .finally(() => {
+        this.pendingLoads.delete(key);
+      });
+    this.pendingLoads.set(key, p);
+    return p;
   }
 
   private async preloadAssets(): Promise<void> {
@@ -235,6 +263,9 @@ export class BuildingWorldManager {
       this.ghostGroup.clear();
       this.ghostCurrentKind = kind;
       const previewStage = BLUEPRINT_CATALOG[kind].maxStage === 1 ? 1 : 2;
+      if (previewStage > 1) {
+        this.preloadKindUpgrades(kind);
+      }
       const built = this.createVisualForStage(kind, previewStage);
       built.visual.traverse((o) => {
         const m = o as THREE.Mesh;
@@ -551,6 +582,8 @@ export class BuildingWorldManager {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.pendingLoads.clear();
     this.bag.dispose();
   }
 }

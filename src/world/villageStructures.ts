@@ -264,14 +264,15 @@ export function tuneStructureMaterials(
   shared: SharedPainterlyUniforms,
   brushes: BrushTextureSet,
   bag: DisposableBag,
-  nightMats: Array<{ mat: THREE.MeshStandardMaterial; baseEmissive: number; nightBoost: number }>
+  nightMats: Array<{ mat: THREE.MeshStandardMaterial; baseEmissive: number; nightBoost: number; siteId?: string }>,
+  siteId?: string
 ): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh) return;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    if (mesh.geometry) bag.add(mesh.geometry);
+    if (mesh.geometry && !mesh.geometry.userData?.sharedCached) bag.add(mesh.geometry);
 
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const clonedMats: THREE.Material[] = [];
@@ -309,7 +310,7 @@ export function tuneStructureMaterials(
           mat.emissive.setHex(0xffb845);
           const baseEmissive = 0.85;
           mat.emissiveIntensity = baseEmissive + shared.uNightFactor.value * 1.4;
-          nightMats.push({ mat, baseEmissive, nightBoost: 1.5 });
+          nightMats.push({ mat, baseEmissive, nightBoost: 1.5, siteId });
         }
         mat.needsUpdate = true;
       }
@@ -328,9 +329,13 @@ export class VillageStructuresManager {
     mat: THREE.MeshStandardMaterial;
     baseEmissive: number;
     nightBoost: number;
+    siteId?: string;
   }> = [];
   private readonly structureMounts = new Map<string, THREE.Group>();
   private readonly modelCache = new Map<VillageStructureKind, THREE.Object3D>();
+  private readonly pendingModelLoads = new Map<VillageStructureKind, Promise<void>>();
+  private readonly pendingSwaps = new Map<string, VillageStructureKind>();
+  private disposed = false;
   private sharedRef?: SharedPainterlyUniforms;
   private brushesRef?: BrushTextureSet;
   private bagRef?: DisposableBag;
@@ -422,7 +427,7 @@ export class VillageStructuresManager {
     if (!template) return null;
 
     const clone = template.clone(true);
-    tuneStructureMaterials(clone, shared, brushes, bag, this.nightEmissiveMats);
+    tuneStructureMaterials(clone, shared, brushes, bag, this.nightEmissiveMats, site.id);
     clone.updateMatrixWorld(true);
 
     const box = new THREE.Box3().setFromObject(clone);
@@ -458,24 +463,50 @@ export class VillageStructuresManager {
 
   /** Visually upgrades a restored monument (e.g. Sunstone Temple Ruin -> Temple Tier 3). */
   public swapStructureKind(siteId: string, newKind: VillageStructureKind): void {
+    if (this.disposed) return;
     const mount = this.structureMounts.get(siteId);
     const site = MONUMENT_STRUCTURE_SITES.find((s) => s.id === siteId) ?? VILLAGE_STRUCTURE_SITES.find((s) => s.id === siteId);
     if (!mount || !site || !this.sharedRef || !this.brushesRef || !this.bagRef) return;
 
+    this.pendingSwaps.set(siteId, newKind);
     const template = this.modelCache.get(newKind);
     if (!template) {
       if (PERF_FLAGS.opt_ktx2_asset_cache) {
-        const loader = createConfiguredGltfLoader();
-        void loadSharedGltf(MODEL_URLS[newKind], loader).then((gltf) => {
-          this.modelCache.set(newKind, gltf.scene);
-          this.swapStructureKind(siteId, newKind);
+        let pending = this.pendingModelLoads.get(newKind);
+        if (!pending) {
+          const loader = createConfiguredGltfLoader();
+          pending = loadSharedGltf(MODEL_URLS[newKind], loader)
+            .then((gltf) => {
+              if (!this.disposed) {
+                this.modelCache.set(newKind, gltf.scene);
+              }
+            })
+            .catch((err) => {
+              console.warn(`Unable to load swapped structure ${newKind}:`, err);
+            })
+            .finally(() => {
+              this.pendingModelLoads.delete(newKind);
+            });
+          this.pendingModelLoads.set(newKind, pending);
+        }
+        void pending.then(() => {
+          if (!this.disposed && this.pendingSwaps.get(siteId) === newKind && this.modelCache.has(newKind)) {
+            this.swapStructureKind(siteId, newKind);
+          }
         });
       }
       return;
     }
 
+    this.pendingSwaps.delete(siteId);
+    for (let i = this.nightEmissiveMats.length - 1; i >= 0; i--) {
+      if (this.nightEmissiveMats[i].siteId === siteId) {
+        this.nightEmissiveMats.splice(i, 1);
+      }
+    }
+
     const clone = template.clone(true);
-    tuneStructureMaterials(clone, this.sharedRef, this.brushesRef, this.bagRef, this.nightEmissiveMats);
+    tuneStructureMaterials(clone, this.sharedRef, this.brushesRef, this.bagRef, this.nightEmissiveMats, siteId);
     clone.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(clone);
     const size = box.getSize(new THREE.Vector3());
@@ -488,6 +519,17 @@ export class VillageStructuresManager {
 
     mount.clear();
     mount.add(scaleHolder);
+    scaleHolder.updateMatrixWorld(true);
+    scaleHolder.traverse((obj) => {
+      obj.matrixAutoUpdate = false;
+    });
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.pendingModelLoads.clear();
+    this.pendingSwaps.clear();
+    this.nightEmissiveMats.length = 0;
   }
 
   public update(nightFactor: number): void {

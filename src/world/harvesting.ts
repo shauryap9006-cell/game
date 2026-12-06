@@ -169,7 +169,10 @@ export class HarvestingSystem {
             m.castShadow = true;
             m.receiveShadow = true;
             const mats = Array.isArray(m.material) ? m.material : [m.material];
-            for (const mat of mats) {
+            const clonedMats: THREE.Material[] = [];
+            for (const orig of mats) {
+              if (!orig) continue;
+              const mat = orig.clone();
               if (mat instanceof THREE.MeshStandardMaterial) {
                 mat.color.multiplyScalar(1.22);
                 mat.metalness = Math.min(mat.metalness, 0.12);
@@ -179,6 +182,12 @@ export class HarvestingSystem {
                   mat.emissiveIntensity = 0.45;
                 }
               }
+              clonedMats.push(mat);
+            }
+            if (Array.isArray(m.material)) {
+              m.material = clonedMats;
+            } else if (clonedMats[0]) {
+              m.material = clonedMats[0];
             }
           });
           this.dropTemplates.set(key, wrapper);

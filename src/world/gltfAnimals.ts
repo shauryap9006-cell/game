@@ -37,10 +37,12 @@ function tuneLoadedObject(root: THREE.Object3D, bag: DisposableBag): void {
     } else {
       mesh.frustumCulled = false;
     }
-    if (mesh.geometry) bag.add(mesh.geometry);
+    if (mesh.geometry && !mesh.geometry.userData?.sharedCached) bag.add(mesh.geometry);
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const mat of mats) {
-      if (!mat) continue;
+    const clonedMats: THREE.Material[] = [];
+    for (const orig of mats) {
+      if (!orig) continue;
+      const mat = orig.clone();
       bag.add(mat);
       if (mat instanceof THREE.MeshStandardMaterial) {
         if (!mat.vertexColors) {
@@ -51,6 +53,12 @@ function tuneLoadedObject(root: THREE.Object3D, bag: DisposableBag): void {
         mat.envMapIntensity = 0.75;
         mat.needsUpdate = true;
       }
+      clonedMats.push(mat);
+    }
+    if (Array.isArray(mesh.material)) {
+      mesh.material = clonedMats;
+    } else if (clonedMats[0]) {
+      mesh.material = clonedMats[0];
     }
   });
 }
