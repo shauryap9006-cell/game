@@ -8,7 +8,7 @@ import { ForestPhysicsWorld } from '../physics/world';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import {
   PLAYABLE_RADIUS,
   WATER_LEVEL,
@@ -149,7 +149,9 @@ export class HarvestingSystem {
     await Promise.all(
       entries.map(async ([key, url]) => {
         try {
-          const gltf = await loader.loadAsync(url);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(url, loader)
+            : await loader.loadAsync(url);
           const box = new THREE.Box3().setFromObject(gltf.scene);
           const size = box.getSize(new THREE.Vector3());
           const center = box.getCenter(new THREE.Vector3());

@@ -1,8 +1,9 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import { getTerrainHeight } from '../utils/noise';
 import { StaticCylinderCollider } from './landmarks';
 import { DisposableBag } from './sharedMesh';
@@ -383,7 +384,7 @@ export class VillageStructuresManager {
       'well',
       'shrine',
       'temple_s1',
-      'temple_s3',
+      ...(PERF_FLAGS.opt_ktx2_asset_cache ? [] : (['temple_s3'] as VillageStructureKind[])),
       'castle_keep',
       'crypt_shrine',
     ];
@@ -391,7 +392,9 @@ export class VillageStructuresManager {
     await Promise.all(
       kinds.map(async (kind) => {
         try {
-          const gltf = await loader.loadAsync(MODEL_URLS[kind]);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(MODEL_URLS[kind], loader)
+            : await loader.loadAsync(MODEL_URLS[kind]);
           this.modelCache.set(kind, gltf.scene);
         } catch (err) {
           console.warn(`Unable to load structure ${kind}:`, err);
@@ -456,9 +459,20 @@ export class VillageStructuresManager {
   /** Visually upgrades a restored monument (e.g. Sunstone Temple Ruin -> Temple Tier 3). */
   public swapStructureKind(siteId: string, newKind: VillageStructureKind): void {
     const mount = this.structureMounts.get(siteId);
-    const template = this.modelCache.get(newKind);
     const site = MONUMENT_STRUCTURE_SITES.find((s) => s.id === siteId) ?? VILLAGE_STRUCTURE_SITES.find((s) => s.id === siteId);
-    if (!mount || !template || !site || !this.sharedRef || !this.brushesRef || !this.bagRef) return;
+    if (!mount || !site || !this.sharedRef || !this.brushesRef || !this.bagRef) return;
+
+    const template = this.modelCache.get(newKind);
+    if (!template) {
+      if (PERF_FLAGS.opt_ktx2_asset_cache) {
+        const loader = createConfiguredGltfLoader();
+        void loadSharedGltf(MODEL_URLS[newKind], loader).then((gltf) => {
+          this.modelCache.set(newKind, gltf.scene);
+          this.swapStructureKind(siteId, newKind);
+        });
+      }
+      return;
+    }
 
     const clone = template.clone(true);
     tuneStructureMaterials(clone, this.sharedRef, this.brushesRef, this.bagRef, this.nightEmissiveMats);

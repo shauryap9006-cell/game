@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { PERF_FLAGS } from '../core/perfFlags';
 import { CylinderObstacle } from '../physics/controller';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import { PLAYABLE_RADIUS, WATER_LEVEL, getWalkableHeight, sampleTerrain } from '../utils/noise';
 import { damp, wrapAngle } from '../utils/random';
 import { SpatialHash2D } from '../utils/spatialGrid';
@@ -228,7 +228,9 @@ export class MonsterManager {
     await Promise.all(
       weaponUrls.map(async (url) => {
         try {
-          const gltf = await loader.loadAsync(url);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(url, loader)
+            : await loader.loadAsync(url);
           const box = new THREE.Box3().setFromObject(gltf.scene);
           const size = box.getSize(new THREE.Vector3());
           const center = box.getCenter(new THREE.Vector3());
@@ -251,7 +253,9 @@ export class MonsterManager {
       speciesList.map(async (sp) => {
         try {
           const cfg = MONSTER_CONFIGS[sp];
-          const gltf = await loader.loadAsync(cfg.url);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(cfg.url, loader)
+            : await loader.loadAsync(cfg.url);
           const root = gltf.scene;
           const tmpMixer = new THREE.AnimationMixer(root);
           const pose = findClip(gltf.animations, ['Idle', 'Idle_Combat', 'Spider_Idle', 'Wasp_Flying']) ?? gltf.animations[0];

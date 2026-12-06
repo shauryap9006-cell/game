@@ -7,7 +7,7 @@ import { SpatialHash2D } from '../utils/spatialGrid';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import {
   BLUEPRINT_CATALOG,
   PlacedStructureRecord,
@@ -116,31 +116,48 @@ export class BuildingWorldManager {
     }
   }
 
+  private async loadTemplateKey(loader: ReturnType<typeof createConfiguredGltfLoader>, key: string, url: string): Promise<void> {
+    if (this.templates.has(key)) return;
+    try {
+      const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+        ? await loadSharedGltf(url, loader)
+        : await loader.loadAsync(url);
+      const root = gltf.scene;
+      const kind = key.split('_')[0] as BlueprintKind;
+      const def = BLUEPRINT_CATALOG[kind];
+      const box = new THREE.Box3().setFromObject(root);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const scale = def.targetSize / Math.max(0.001, size[def.sizeAxis]);
+      const holder = new THREE.Group();
+      holder.scale.setScalar(scale);
+      holder.position.set(-center.x * scale, -box.min.y * scale - 0.08, -center.z * scale);
+      holder.add(root);
+      tuneStructureMaterials(holder, this.shared, this.brushes, this.bag, []);
+      this.templates.set(key, holder);
+    } catch (err) {
+      console.warn(`Failed loading building ${key}:`, err);
+    }
+  }
+
   private async preloadAssets(): Promise<void> {
     const loader = createConfiguredGltfLoader();
-    const entries = Object.entries(STRUCTURE_ASSET_PATHS);
-    await Promise.all(
-      entries.map(async ([key, url]) => {
-        try {
-          const gltf = await loader.loadAsync(url);
-          const root = gltf.scene;
-          const kind = key.split('_')[0] as BlueprintKind;
-          const def = BLUEPRINT_CATALOG[kind];
-          const box = new THREE.Box3().setFromObject(root);
-          const size = box.getSize(new THREE.Vector3());
-          const center = box.getCenter(new THREE.Vector3());
-          const scale = def.targetSize / Math.max(0.001, size[def.sizeAxis]);
-          const holder = new THREE.Group();
-          holder.scale.setScalar(scale);
-          holder.position.set(-center.x * scale, -box.min.y * scale - 0.08, -center.z * scale);
-          holder.add(root);
-          tuneStructureMaterials(holder, this.shared, this.brushes, this.bag, []);
-          this.templates.set(key, holder);
-        } catch (err) {
-          console.warn(`Failed loading building ${key}:`, err);
-        }
-      })
+    const entries = Object.entries(STRUCTURE_ASSET_PATHS).filter(([key]) =>
+      !PERF_FLAGS.opt_ktx2_asset_cache || key.endsWith('_1')
     );
+    await Promise.all(entries.map(([key, url]) => this.loadTemplateKey(loader, key, url)));
+  }
+
+  private preloadKindUpgrades(kind: BlueprintKind): void {
+    if (!PERF_FLAGS.opt_ktx2_asset_cache) return;
+    const loader = createConfiguredGltfLoader();
+    for (const s of [2, 3]) {
+      const key = `${kind}_${s}`;
+      const url = STRUCTURE_ASSET_PATHS[key];
+      if (url && !this.templates.has(key)) {
+        void this.loadTemplateKey(loader, key, url);
+      }
+    }
   }
 
   private createVisualForStage(kind: BlueprintKind, stage: number): { visual: THREE.Object3D; flameMesh: THREE.Mesh | null } {
@@ -300,6 +317,7 @@ export class BuildingWorldManager {
     mount.position.set(record.x, record.y, record.z);
     mount.rotation.y = record.yaw;
     const built = this.createVisualForStage(kind, initialStage);
+    this.preloadKindUpgrades(kind);
     mount.add(built.visual);
 
     let light: THREE.PointLight | null = null;

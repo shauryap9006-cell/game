@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { HeldItemVisualKind, HeroId } from '../core/types';
 import { PERF_FLAGS } from '../core/perfFlags';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, disposeObjectGpuResources, loadSharedGltf } from '../utils/gltfLoader';
 
 export type HeroGltfAnimKey =
   | 'idle'
@@ -283,7 +283,10 @@ function getToolTemplate(kind: HeldItemVisualKind): Promise<THREE.Object3D> {
   let pending = toolTemplateCache.get(kind);
   if (!pending) {
     const loader = createConfiguredGltfLoader();
-    pending = loader.loadAsync(TOOL_URLS[kind]).then((gltf) => {
+    pending = (PERF_FLAGS.opt_ktx2_asset_cache
+      ? loadSharedGltf(TOOL_URLS[kind], loader)
+      : loader.loadAsync(TOOL_URLS[kind])
+    ).then((gltf) => {
       const box = new THREE.Box3().setFromObject(gltf.scene);
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(0.001, size.x, size.y, size.z);
@@ -330,12 +333,34 @@ const templateCache = new Map<
   }>
 >();
 
+const heroLruOrder: HeroId[] = [];
+const MAX_CACHED_HERO_TEMPLATES = 2;
+
 export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
+  const touchLru = (heroId: HeroId) => {
+    const idx = heroLruOrder.indexOf(heroId);
+    if (idx !== -1) heroLruOrder.splice(idx, 1);
+    heroLruOrder.push(heroId);
+    if (PERF_FLAGS.opt_ktx2_asset_cache && heroLruOrder.length > MAX_CACHED_HERO_TEMPLATES) {
+      const oldest = heroLruOrder.shift();
+      if (oldest && oldest !== heroId) {
+        const evictedPromise = templateCache.get(oldest);
+        templateCache.delete(oldest);
+        if (evictedPromise) {
+          void evictedPromise.then((t) => disposeObjectGpuResources(t.scene));
+        }
+      }
+    }
+  };
+
   let pending = templateCache.get(id);
   if (!pending) {
     const cfg = HERO_CONFIGS[id];
     const loader = createConfiguredGltfLoader();
-    pending = loader.loadAsync(cfg.url).then((gltf) => {
+    const rawLoader = PERF_FLAGS.opt_ktx2_asset_cache
+      ? loadSharedGltf(cfg.url, loader)
+      : loader.loadAsync(cfg.url);
+    pending = rawLoader.then((gltf) => {
       const scene = gltf.scene;
       hideNodesByName(scene, cfg.hiddenNodes);
       const tmpMixer = new THREE.AnimationMixer(scene);
@@ -359,6 +384,7 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     });
     templateCache.set(id, pending);
   }
+  touchLru(id);
 
   const tpl = await pending;
   const bag = new Set<{ dispose: () => void }>();

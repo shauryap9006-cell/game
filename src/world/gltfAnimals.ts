@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { loadSharedGltf } from '../utils/gltfLoader';
 import { PERF_FLAGS } from '../core/perfFlags';
 import { DisposableBag } from './sharedMesh';
 
@@ -72,7 +73,7 @@ export async function loadNormalizedGltfTemplate(
   bag: DisposableBag,
   poseClipNames: string[] = ['Idle', 'Idle_2', 'Survey']
 ): Promise<NormalizedGltfTemplate> {
-  const gltf = await loader.loadAsync(url);
+  const gltf = PERF_FLAGS.opt_ktx2_asset_cache ? await loadSharedGltf(url, loader) : await loader.loadAsync(url);
   const root = gltf.scene;
   tuneLoadedObject(root, bag);
 
