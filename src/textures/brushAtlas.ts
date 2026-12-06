@@ -1,5 +1,12 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SeededRandom } from '../utils/random';
+
+const bakedDerivLookup = new WeakMap<THREE.Texture, THREE.DataTexture>();
+
+export function getBakedDerivTexture(tex?: THREE.Texture | null): THREE.DataTexture | null {
+  return tex ? bakedDerivLookup.get(tex) ?? null : null;
+}
 
 export interface BrushTextureSet {
   impastoMap: THREE.CanvasTexture;
@@ -534,30 +541,25 @@ export function createBrushTextureSet(renderer: THREE.WebGLRenderer): BrushTextu
   const paperGrainMap = createPaperGrainTexture(maxAniso);
   const softParticleMap = createSoftParticleTexture(maxAniso);
 
-  const brushDerivMap = bakeCanvasRedDerivPairs(
-    impastoMap.image as HTMLCanvasElement,
-    0.032,
-    true,
-    barkSmearMap.image as HTMLCanvasElement,
-    0.032,
-    true,
-    512
-  );
-  const leafDerivMap = bakeCanvasRedDerivPairs(
-    leafClusterMap.image as HTMLCanvasElement,
-    0.006,
-    false,
-    null,
-    0.006,
-    false,
-    512
-  );
+  const makeDummyDeriv = () => {
+    const tex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+    tex.flipY = false;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
 
-  impastoMap.userData.derivMap = brushDerivMap;
-  impastoMap.userData.derivChannel = 0.0;
-  barkSmearMap.userData.derivMap = brushDerivMap;
-  barkSmearMap.userData.derivChannel = 1.0;
-  leafClusterMap.userData.derivMap = leafDerivMap;
+  const brushDerivMap = PERF_FLAGS.opt_baked_brush_derivatives
+    ? bakeCanvasRedDerivPairs(impastoMap.image as HTMLCanvasElement, 0.032, true, null, 0.032, true, 512)
+    : makeDummyDeriv();
+  const leafDerivMap = PERF_FLAGS.opt_baked_brush_derivatives
+    ? bakeCanvasRedDerivPairs(leafClusterMap.image as HTMLCanvasElement, 0.006, false, null, 0.006, false, 512)
+    : makeDummyDeriv();
+
+  if (PERF_FLAGS.opt_baked_brush_derivatives) {
+    bakedDerivLookup.set(impastoMap, brushDerivMap);
+    bakedDerivLookup.set(leafClusterMap, leafDerivMap);
+  }
 
   return {
     impastoMap,

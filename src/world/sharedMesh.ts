@@ -3,6 +3,7 @@ import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometr
 import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { FOLIAGE_FRAGMENT_SHADER, FOLIAGE_VERTEX_SHADER } from '../shaders/foliage.glsl';
+import { getBakedDerivTexture } from '../textures/brushAtlas';
 
 export interface Disposable {
   dispose(): void;
@@ -23,6 +24,10 @@ export class DisposableBag implements Disposable {
     for (const item of items) {
       this.items.add(item);
     }
+  }
+
+  public delete(item: Disposable): void {
+    this.items.delete(item);
   }
 
   public dispose(): void {
@@ -355,7 +360,7 @@ export function createFoliageMaterial(
   leafAtlas: THREE.Texture,
   bag?: DisposableBag
 ): THREE.ShaderMaterial {
-  const leafDeriv = (leafAtlas?.userData?.derivMap as THREE.Texture | undefined) ?? null;
+  const leafDeriv = getBakedDerivTexture(leafAtlas);
   const useBaked = PERF_FLAGS.opt_baked_brush_derivatives && leafDeriv !== null;
   const mat = new THREE.ShaderMaterial({
     defines: useBaked ? { USE_BAKED_DERIV: '' } : undefined,

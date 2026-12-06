@@ -149,21 +149,11 @@ ${PAINTERLY_COMMON_GLSL}
 vec3 sampleTriplanar(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
   vec3 blend = abs(n);
   blend = pow(blend, vec3(3.0));
-  #ifdef USE_BAKED_DERIV
-    vec3 activeMask = step(vec3(0.02), blend);
-    vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
-    vec3 acc = vec3(0.0);
-    if (normBlend.x > 0.0) acc += texture2D(tex, p.zy * scale + shimmer).rgb * normBlend.x;
-    if (normBlend.y > 0.0) acc += texture2D(tex, p.xz * scale + shimmer).rgb * normBlend.y;
-    if (normBlend.z > 0.0) acc += texture2D(tex, p.xy * scale + shimmer).rgb * normBlend.z;
-    return acc;
-  #else
-    blend /= (blend.x + blend.y + blend.z + 0.0001);
-    vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
-    vec3 cy = texture2D(tex, p.xz * scale + shimmer).rgb;
-    vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
-    return cx * blend.x + cy * blend.y + cz * blend.z;
-  #endif
+  blend /= (blend.x + blend.y + blend.z + 0.0001);
+  vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
+  vec3 cy = texture2D(tex, p.xz * scale + shimmer).rgb;
+  vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
+  return cx * blend.x + cy * blend.y + cz * blend.z;
 }
 
 #ifdef USE_BAKED_DERIV
@@ -309,9 +299,11 @@ export function createPainterlySurfaceMaterial(
     : base.clone().offsetHSL(0.03, 0.06, 0.09);
   const contrast = opts.strokeContrast ?? 0.65;
 
-  const derivMap = (opts.brushMap?.userData?.derivMap as THREE.Texture | undefined) ?? null;
-  const derivChannel = (opts.brushMap?.userData?.derivChannel as number | undefined) ?? 0.0;
-  const useBakedDeriv = PERF_FLAGS.opt_baked_brush_derivatives && derivMap !== null;
+  // Close-up foreground props/stone stay on exact central-difference relief so cel-ramp steps remain pixel-identical;
+  // terrain & foliage shaders consume the baked derivative maps across high-overdraw landscape pixels.
+  const derivMap = null;
+  const derivChannel = 0.0;
+  const useBakedDeriv = false;
 
   return new THREE.ShaderMaterial({
     vertexShader: SURFACE_VERTEX_SHADER,

@@ -14,6 +14,7 @@ interface MergeBucketEntry {
   relMatrix: THREE.Matrix4;
   castShadow: boolean;
   receiveShadow: boolean;
+  renderOrder: number;
   material: THREE.Material;
 }
 
@@ -50,6 +51,7 @@ export function consolidateStaticMeshesByMaterial(
       return;
     }
     if (
+      !mesh.visible ||
       (mesh as THREE.InstancedMesh).isInstancedMesh ||
       (mesh as THREE.SkinnedMesh).isSkinnedMesh ||
       Array.isArray(mesh.material) ||
@@ -73,7 +75,7 @@ export function consolidateStaticMeshesByMaterial(
       const cz = Math.floor(e[14] / cellSize);
       cellSuffix = `|${cx},${cz}`;
     }
-    const key = `${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}${cellSuffix}`;
+    const key = `${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}${cellSuffix}`;
     let arr = buckets.get(key);
     if (!arr) {
       arr = [];
@@ -84,6 +86,7 @@ export function consolidateStaticMeshesByMaterial(
       relMatrix: rel,
       castShadow: mesh.castShadow,
       receiveShadow: mesh.receiveShadow,
+      renderOrder: mesh.renderOrder,
       material: mat,
     });
   });
@@ -135,6 +138,7 @@ export function consolidateStaticMeshesByMaterial(
     const combined = new THREE.Mesh(merged, first.material);
     combined.castShadow = first.castShadow;
     combined.receiveShadow = first.receiveShadow;
+    combined.renderOrder = first.renderOrder;
     combined.frustumCulled = true;
     combined.matrixAutoUpdate = false;
     combined.updateMatrix();
@@ -251,6 +255,7 @@ export function splitInstancedMeshBySector(
     out.push(mesh);
   }
 
+  bag.delete(src);
   src.dispose();
   return out;
 }
@@ -307,7 +312,10 @@ export function consolidatePivotWithVertexAccent(
 
     const brushTex = u.uBrushMap.value as THREE.Texture | null;
     const brushId = brushTex ? brushTex.uuid : 'none';
-    const key = `${brushId}|${sm.side}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}`;
+    const brushScale = (u.uBrushScale?.value as number | undefined) ?? 0.35;
+    const colorJitter = (u.uColorJitter?.value as number | undefined) ?? 0.091;
+    const outlineBoost = (u.uOutlineBoost?.value as number | undefined) ?? 0.0;
+    const key = `${brushId}|${sm.side}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${brushScale.toFixed(3)}|${colorJitter.toFixed(3)}|${outlineBoost.toFixed(3)}`;
     let arr = buckets.get(key);
     if (!arr) {
       arr = [];
@@ -318,6 +326,7 @@ export function consolidatePivotWithVertexAccent(
       relMatrix: rel,
       castShadow: mesh.castShadow,
       receiveShadow: mesh.receiveShadow,
+      renderOrder: mesh.renderOrder,
       material: sm,
     });
   });
@@ -374,17 +383,23 @@ export function consolidatePivotWithVertexAccent(
 
     const first = entries[0];
     const firstMat = first.material as THREE.ShaderMaterial;
-    const clonedMat = firstMat.clone();
-    // Preserve live shared uniform objects (uSunColor, uNightFactor, uFogColor, uTime, etc.) broken by UniformsUtils.clone()
-    for (const k of Object.keys(firstMat.uniforms)) {
-      clonedMat.uniforms[k] = firstMat.uniforms[k];
-    }
-    clonedMat.defines = { ...(clonedMat.defines || {}), USE_VERTEX_ACCENT: '' };
+    // Construct directly with shared uniform references so ShaderMaterial.clone() never serializes textures/userData
+    const clonedMat = new THREE.ShaderMaterial({
+      vertexShader: firstMat.vertexShader,
+      fragmentShader: firstMat.fragmentShader,
+      side: firstMat.side,
+      transparent: firstMat.transparent,
+      depthWrite: firstMat.depthWrite,
+      depthTest: firstMat.depthTest,
+      defines: { ...(firstMat.defines || {}), USE_VERTEX_ACCENT: '' },
+      uniforms: { ...firstMat.uniforms },
+    });
     bag.add(clonedMat);
 
     const combined = new THREE.Mesh(merged, clonedMat);
     combined.castShadow = first.castShadow;
     combined.receiveShadow = first.receiveShadow;
+    combined.renderOrder = first.renderOrder;
     combined.frustumCulled = true;
     root.add(combined);
 

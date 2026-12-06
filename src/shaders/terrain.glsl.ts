@@ -51,20 +51,17 @@ ${PAINTERLY_COMMON_GLSL}
 vec3 sampleContourBrush(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
   vec3 blend = abs(n);
   blend = pow(blend, vec3(3.0));
+  blend /= (blend.x + blend.y + blend.z + 0.0001);
   #ifdef USE_BAKED_DERIV
-    vec3 activeMask = step(vec3(0.02), blend);
-    vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
     vec3 acc = vec3(0.0);
-    if (normBlend.x > 0.0) acc += texture2D(tex, p.zy * scale + shimmer).rgb * normBlend.x;
-    if (normBlend.y > 0.0) {
+    if (blend.x > 0.001) acc += texture2D(tex, p.zy * scale + shimmer).rgb * blend.x;
+    if (blend.y > 0.001) {
       vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
-      acc += texture2D(tex, contourUv).rgb * normBlend.y;
+      acc += texture2D(tex, contourUv).rgb * blend.y;
     }
-    if (normBlend.z > 0.0) acc += texture2D(tex, p.xy * scale + shimmer).rgb * normBlend.z;
+    if (blend.z > 0.001) acc += texture2D(tex, p.xy * scale + shimmer).rgb * blend.z;
     return acc;
   #else
-    blend /= (blend.x + blend.y + blend.z + 0.0001);
-
     vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
     vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
     vec3 cy = texture2D(tex, contourUv).rgb;
@@ -85,29 +82,28 @@ vec2 sampleContourBakedGrad(
   float eps
 ) {
   vec3 blend = pow(abs(n), vec3(3.0));
-  vec3 activeMask = step(vec3(0.02), blend);
-  vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
+  blend /= (blend.x + blend.y + blend.z + 0.0001);
   float scaleFactor = (eps * scale) / 0.032;
   vec2 outDiff = vec2(0.0);
-  if (normBlend.x > 0.0) {
+  if (blend.x > 0.001) {
     vec2 g = texture2D(derivTex, p.zy * scale + shimmer).rg * (255.0 / 127.0) - (128.0 / 127.0);
-    outDiff.x += normBlend.x * (g.x * T.z + g.y * T.y);
-    outDiff.y += normBlend.x * (g.x * B.z + g.y * B.y);
+    outDiff.x += blend.x * (g.x * T.z + g.y * T.y);
+    outDiff.y += blend.x * (g.x * B.z + g.y * B.y);
   }
-  if (normBlend.y > 0.0) {
+  if (blend.y > 0.001) {
     vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
     vec2 g = texture2D(derivTex, contourUv).rg * (255.0 / 127.0) - (128.0 / 127.0);
     float dTu = T.x * 0.86 + T.z * 0.51;
     float dTv = T.z * 0.86 - T.x * 0.51;
     float dBu = B.x * 0.86 + B.z * 0.51;
     float dBv = B.z * 0.86 - B.x * 0.51;
-    outDiff.x += normBlend.y * (g.x * dTu + g.y * dTv);
-    outDiff.y += normBlend.y * (g.x * dBu + g.y * dBv);
+    outDiff.x += blend.y * (g.x * dTu + g.y * dTv);
+    outDiff.y += blend.y * (g.x * dBu + g.y * dBv);
   }
-  if (normBlend.z > 0.0) {
+  if (blend.z > 0.001) {
     vec2 g = texture2D(derivTex, p.xy * scale + shimmer).rg * (255.0 / 127.0) - (128.0 / 127.0);
-    outDiff.x += normBlend.z * (g.x * T.x + g.y * T.y);
-    outDiff.y += normBlend.z * (g.x * B.x + g.y * B.y);
+    outDiff.x += blend.z * (g.x * T.x + g.y * T.y);
+    outDiff.y += blend.z * (g.x * B.x + g.y * B.y);
   }
   return outDiff * scaleFactor;
 }
