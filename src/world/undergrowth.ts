@@ -1097,6 +1097,21 @@ export class ForestUndergrowth {
         this.chunkWorker.onmessage = (ev: MessageEvent<WorkerChunkResponse>) => {
           this.completedChunkQueue.push(ev.data);
         };
+        this.chunkWorker.onerror = () => {
+          this.chunkWorker?.terminate();
+          this.chunkWorker = null;
+          this.completedChunkQueue.length = 0;
+          for (const tier of this.grassTiers) {
+            for (const c of tier.chunks) c.inFlightJobId = 0;
+            tier.lastMinTx = 999999;
+          }
+          for (const pool of this.flowerPools) {
+            for (const tier of [pool.nearTier, pool.farTier]) {
+              for (const c of tier.chunks) c.inFlightJobId = 0;
+              tier.lastMinTx = 999999;
+            }
+          }
+        };
       } catch {
         this.chunkWorker = null;
       }
@@ -1122,7 +1137,7 @@ export class ForestUndergrowth {
 
   private drainCompletedChunks(): void {
     let uploads = 0;
-    while (this.completedChunkQueue.length > 0 && uploads < 2) {
+    while (this.completedChunkQueue.length > 0 && uploads < 6) {
       const msg = this.completedChunkQueue.shift()!;
       if (msg.kind === 'grass') {
         const tier = this.grassTiers[msg.tierIdx];
@@ -1901,7 +1916,7 @@ export class ForestUndergrowth {
           const leaf = createBotanicalLeafGeometry({
             width: 0.28,
             length: 0.36,
-            segsW: PERF_FLAGS.opt_meshopt_foliage_lods ? 1 : 2,
+            segsW: 2,
             segsH: 2,
             archZ: 0.11,
             archDrop: 0.18,
