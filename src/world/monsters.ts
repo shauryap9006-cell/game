@@ -153,6 +153,7 @@ export interface ActiveMonster {
   isDying: boolean;
   deathTimer: number;
   missionId: string | null;
+  animAccum?: number;
 }
 
 interface ProjectileBolt {
@@ -196,6 +197,7 @@ export class MonsterManager {
   private readonly bolts: ProjectileBolt[] = [];
 
   private readonly bag = new DisposableBag();
+  private animTick = 0;
   private readonly templates = new Map<MonsterSpecies, MonsterTemplate>();
   private readonly weaponTemplates = new Map<string, THREE.Object3D>();
   private readonly heroBoltGeo: THREE.BufferGeometry;
@@ -413,6 +415,7 @@ export class MonsterManager {
     // Clear any leftover mobs for the same mission before re-spawning
     for (let i = this.active.length - 1; i >= 0; i--) {
       if (this.active[i].missionId === missionId) {
+        this.releaseMonsterResources(this.active[i]);
         this.group.remove(this.active[i].mount);
         this.active.splice(i, 1);
       }
@@ -546,8 +549,23 @@ export class MonsterManager {
     return { blocked: false, pushX: 0, pushZ: 0 };
   }
 
+  private releaseMonsterResources(m: ActiveMonster): void {
+    if (!PERF_FLAGS.opt_dirty_uploads_anim_warmup) return;
+    m.mixer.stopAllAction();
+    m.mixer.uncacheRoot(m.mount);
+    for (let k = 0; k < m.meshes.length; k++) {
+      const raw = m.meshes[k].material;
+      if (Array.isArray(raw)) {
+        for (const mt of raw) mt.dispose();
+      } else if (raw) {
+        raw.dispose();
+      }
+    }
+  }
+
   public clearAllOnRespawn(): void {
     for (let i = this.active.length - 1; i >= 0; i--) {
+      this.releaseMonsterResources(this.active[i]);
       this.group.remove(this.active[i].mount);
       this.active.splice(i, 1);
     }
@@ -654,10 +672,24 @@ export class MonsterManager {
     }
 
     // 3. Step All Active Monsters
+    const useDirtyAnim = PERF_FLAGS.opt_dirty_uploads_anim_warmup;
+    this.animTick++;
+    const animTick = this.animTick;
     for (let i = this.active.length - 1; i >= 0; i--) {
       const m = this.active[i];
       const cfg = MONSTER_CONFIGS[m.species];
-      m.mixer.update(dt);
+      const mDx = m.x - heroPos.x;
+      const mDz = m.z - heroPos.z;
+      const mDistSq = mDx * mDx + mDz * mDz;
+      if (useDirtyAnim && mDistSq > 35 * 35) {
+        m.animAccum = (m.animAccum ?? 0) + dt;
+        if (((i + animTick) & 1) === 0) {
+          m.mixer.update(m.animAccum);
+          m.animAccum = 0;
+        }
+      } else {
+        m.mixer.update(dt);
+      }
 
       // Visual flash update (white when damaged, crimson glow when telegraphing attack)
       if (m.hitFlashTimer > 0) {
@@ -677,6 +709,7 @@ export class MonsterManager {
         m.kvz *= 0.85;
         m.mount.position.set(m.x, getWalkableHeight(m.x, m.z) + cfg.flyHeight, m.z);
         if (m.deathTimer <= 0) {
+          this.releaseMonsterResources(m);
           this.group.remove(m.mount);
           this.active.splice(i, 1);
           this.vfx.spawnMagicBurst(m.x, m.y + 0.7, m.z, 0xd8c9ff, 12, 3.0);

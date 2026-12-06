@@ -41,11 +41,13 @@ interface AnimalActor {
   hasAntlers?: boolean;
   preferEatingIdle?: boolean;
   gltfRig?: GltfAnimatedInstance;
+  animAccum?: number;
 }
 
 interface GltfSkyFlier {
   root: THREE.Group;
   mixer: THREE.AnimationMixer;
+  animAccum?: number;
   homeX: number;
   homeZ: number;
   rx: number;
@@ -1754,9 +1756,13 @@ export class WoodlandAnimals {
     };
   }
 
+  private animTick = 0;
+
   public update(dt: number, time: number, heroPos: THREE.Vector3, heroSpeed: number): void {
     const safeDt = Math.min(Math.max(dt, 0), 0.1);
     const rngNext = () => this.rng.next();
+    this.animTick++;
+    const useAnimLod = PERF_FLAGS.opt_dirty_uploads_anim_warmup;
 
     for (let i = 0; i < this.actors.length; i++) {
       const act = this.actors[i];
@@ -1773,7 +1779,16 @@ export class WoodlandAnimals {
 
       if (act.gltfRig) {
         const loco = b.state === 'flee' || b.speed > 3.2 ? 'run' : b.speed > 0.15 ? 'walk' : 'idle';
-        updateGltfLocomotion(act.gltfRig, loco, b.speed, safeDt);
+        if (useAnimLod && distSq > 32 * 32) {
+          act.animAccum = (act.animAccum ?? 0) + safeDt;
+          const stride = distSq > 75 * 75 ? 3 : 2;
+          if ((i + this.animTick) % stride === 0) {
+            updateGltfLocomotion(act.gltfRig, loco, b.speed, act.animAccum);
+            act.animAccum = 0;
+          }
+        } else {
+          updateGltfLocomotion(act.gltfRig, loco, b.speed, safeDt);
+        }
         continue;
       }
 
@@ -2007,7 +2022,16 @@ export class WoodlandAnimals {
       }
       fl.root.position.set(fl.x, flyY, fl.z);
       fl.root.rotation.set(0, fl.yaw, fl.speed > 0 ? -0.18 : 0.18);
-      fl.mixer.update(safeDt);
+      if (useAnimLod && distSq > 35 * 35) {
+        fl.animAccum = (fl.animAccum ?? 0) + safeDt;
+        const stride = distSq > 85 * 85 ? 3 : 2;
+        if ((i + this.animTick) % stride === 0) {
+          fl.mixer.update(fl.animAccum);
+          fl.animAccum = 0;
+        }
+      } else {
+        fl.mixer.update(safeDt);
+      }
     }
   }
 

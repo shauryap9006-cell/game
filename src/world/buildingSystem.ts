@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SurvivalInventory } from '../core/inventory';
 import { BlueprintKind, StashedBuildingHud } from '../core/types';
 import { CylinderObstacle } from '../physics/controller';
@@ -20,8 +21,11 @@ interface LoadedStructureInstance {
   record: PlacedStructureRecord;
   mount: THREE.Group;
   light: THREE.PointLight | null;
+  lightSpec: { y: number; baseIntensity: number; distance: number } | null;
   flameMesh: THREE.Mesh | null;
 }
+
+const MAX_BUILDING_POINT_LIGHTS = 4;
 
 const STRUCTURE_ASSET_PATHS: Record<string, string> = {
   cottage_1: '/models/structures/cottage_s1.glb',
@@ -67,6 +71,7 @@ export class BuildingWorldManager {
   private readonly placedRecordsCache: PlacedStructureRecord[] = [];
   private readonly shared: SharedPainterlyUniforms;
   private readonly brushes: BrushTextureSet;
+  private readonly pooledLights: THREE.PointLight[] = [];
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
     this.shared = shared;
@@ -96,6 +101,14 @@ export class BuildingWorldManager {
 
     this.ghostGroup.visible = false;
     this.group.add(this.ghostGroup);
+    if (PERF_FLAGS.opt_dirty_uploads_anim_warmup) {
+      for (let i = 0; i < MAX_BUILDING_POINT_LIGHTS; i++) {
+        const pl = new THREE.PointLight(0xffbe5c, 0, 14, 1.6);
+        pl.position.set(0, -500, 0);
+        this.pooledLights.push(pl);
+        this.group.add(pl);
+      }
+    }
     scene.add(this.group);
 
     if (typeof window !== 'undefined') {
@@ -290,17 +303,25 @@ export class BuildingWorldManager {
     mount.add(built.visual);
 
     let light: THREE.PointLight | null = null;
+    let lightSpec: LoadedStructureInstance['lightSpec'] = null;
     if (sanctuaryRadius > 0 || kind === 'campfire' || kind === 'lantern') {
-      light = new THREE.PointLight(0xffbe5c, initialStage >= 1 ? 2.4 : 0.8, Math.max(8, sanctuaryRadius * 1.4), 1.6);
-      light.position.set(0, kind === 'lantern' ? 2.4 : 1.8, 0);
-      mount.add(light);
+      const ly = kind === 'lantern' ? 2.4 : 1.8;
+      const baseIntensity = initialStage >= 1 ? 2.4 : 0.8;
+      const distance = Math.max(8, sanctuaryRadius * 1.4);
+      if (PERF_FLAGS.opt_dirty_uploads_anim_warmup) {
+        lightSpec = { y: ly, baseIntensity, distance };
+      } else {
+        light = new THREE.PointLight(0xffbe5c, baseIntensity, distance, 1.6);
+        light.position.set(0, ly, 0);
+        mount.add(light);
+      }
     }
     if (kind === 'campfire') {
       this.campfirePositions.push(new THREE.Vector3(record.x, record.y + 0.35, record.z));
     }
 
     this.group.add(mount);
-    this.placed.push({ record, mount, light, flameMesh: built.flameMesh });
+    this.placed.push({ record, mount, light, lightSpec, flameMesh: built.flameMesh });
     this.placedRecordsCache.push(record);
     const addedObs = { x: record.x, z: record.z, radius: record.colliderRadius };
     obstacles.push(addedObs);
@@ -365,6 +386,10 @@ export class BuildingWorldManager {
       if (entry.light) {
         entry.light.intensity = 1.6 + nextStage * 0.9;
         entry.light.distance = Math.max(10, target.sanctuaryRadius * 1.45);
+      }
+      if (entry.lightSpec) {
+        entry.lightSpec.baseIntensity = 1.6 + nextStage * 0.9;
+        entry.lightSpec.distance = Math.max(10, target.sanctuaryRadius * 1.45);
       }
       if (target.stage === target.maxStage && target.kind === 'cottage') {
         this.campfirePositions.push(new THREE.Vector3(target.x, target.y + 3.5, target.z));
@@ -461,7 +486,36 @@ export class BuildingWorldManager {
     return null;
   }
 
-  public updateNightLighting(time: number, nightFactor: number): void {
+  public updateNightLighting(time: number, nightFactor: number, heroPos?: THREE.Vector3): void {
+    if (PERF_FLAGS.opt_dirty_uploads_anim_warmup && this.pooledLights.length > 0) {
+      const refX = heroPos?.x ?? 0;
+      const refZ = heroPos?.z ?? 0;
+      const candidates: Array<{ idx: number; dSq: number; p: LoadedStructureInstance }> = [];
+      for (let i = 0; i < this.placed.length; i++) {
+        const p = this.placed[i];
+        if (p.lightSpec) {
+          const dx = p.record.x - refX;
+          const dz = p.record.z - refZ;
+          candidates.push({ idx: i, dSq: dx * dx + dz * dz, p });
+        }
+      }
+      candidates.sort((a, b) => a.dSq - b.dSq);
+      for (let slot = 0; slot < this.pooledLights.length; slot++) {
+        const pl = this.pooledLights[slot];
+        if (slot < candidates.length && candidates[slot].dSq < 65 * 65) {
+          const c = candidates[slot];
+          const spec = c.p.lightSpec!;
+          const flicker = 0.92 + Math.sin(time * 8.4 + c.idx) * 0.08;
+          pl.position.set(c.p.record.x, c.p.record.y + spec.y, c.p.record.z);
+          pl.distance = spec.distance;
+          pl.intensity = (0.8 + nightFactor * 2.8) * flicker;
+        } else {
+          pl.intensity = 0;
+        }
+      }
+      return;
+    }
+
     for (let i = 0; i < this.placed.length; i++) {
       const p = this.placed[i];
       if (p.light) {

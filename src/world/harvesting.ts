@@ -89,6 +89,8 @@ export class HarvestingSystem {
   private readonly allTrees: TreeCollider[];
 
   private readonly dropTemplates = new Map<string, THREE.Object3D>();
+  private sharedHeartGeo: THREE.OctahedronGeometry | null = null;
+  private sharedHeartMat: THREE.MeshStandardMaterial | null = null;
   private readonly activeDrops: DropItem[] = [];
   private readonly fallingTrunks: FallingTrunk[] = [];
   private readonly cutTrees: CutTreeRecord[] = [];
@@ -273,16 +275,31 @@ export class HarvestingSystem {
     const radius = 0.26;
     const grp = new THREE.Group();
     if (kind === 'heart') {
-      const heartGeo = new THREE.OctahedronGeometry(0.24, 1);
-      const heartMat = new THREE.MeshStandardMaterial({
-        color: 0xff5470,
-        emissive: 0xff2b55,
-        emissiveIntensity: 0.65,
-        roughness: 0.35,
-      });
-      this.bag.add(heartGeo);
-      this.bag.add(heartMat);
-      grp.add(new THREE.Mesh(heartGeo, heartMat));
+      if (PERF_FLAGS.opt_dirty_uploads_anim_warmup) {
+        if (!this.sharedHeartGeo) this.sharedHeartGeo = this.bag.add(new THREE.OctahedronGeometry(0.24, 1));
+        if (!this.sharedHeartMat) {
+          this.sharedHeartMat = this.bag.add(
+            new THREE.MeshStandardMaterial({
+              color: 0xff5470,
+              emissive: 0xff2b55,
+              emissiveIntensity: 0.65,
+              roughness: 0.35,
+            })
+          );
+        }
+        grp.add(new THREE.Mesh(this.sharedHeartGeo, this.sharedHeartMat));
+      } else {
+        const heartGeo = new THREE.OctahedronGeometry(0.24, 1);
+        const heartMat = new THREE.MeshStandardMaterial({
+          color: 0xff5470,
+          emissive: 0xff2b55,
+          emissiveIntensity: 0.65,
+          roughness: 0.35,
+        });
+        this.bag.add(heartGeo);
+        this.bag.add(heartMat);
+        grp.add(new THREE.Mesh(heartGeo, heartMat));
+      }
     } else {
       const tpl = this.dropTemplates.get(kind);
       if (tpl) {

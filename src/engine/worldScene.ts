@@ -246,7 +246,7 @@ export class WorldScene {
       params.cameraPos,
       shared.uNightFactor.value
     );
-    this.buildings.updateNightLighting(params.simTime, shared.uNightFactor.value);
+    this.buildings.updateNightLighting(params.simTime, shared.uNightFactor.value, params.heroPos);
 
     let newlyDiscoveredLandmarkName: string | null = null;
     if (params.isPlaying) {

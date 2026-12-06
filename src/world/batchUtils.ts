@@ -373,7 +373,12 @@ export function consolidatePivotWithVertexAccent(
     bag.add(merged);
 
     const first = entries[0];
-    const clonedMat = (first.material as THREE.ShaderMaterial).clone();
+    const firstMat = first.material as THREE.ShaderMaterial;
+    const clonedMat = firstMat.clone();
+    // Preserve live shared uniform objects (uSunColor, uNightFactor, uFogColor, uTime, etc.) broken by UniformsUtils.clone()
+    for (const k of Object.keys(firstMat.uniforms)) {
+      clonedMat.uniforms[k] = firstMat.uniforms[k];
+    }
     clonedMat.defines = { ...(clonedMat.defines || {}), USE_VERTEX_ACCENT: '' };
     bag.add(clonedMat);
 

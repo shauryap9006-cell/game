@@ -25,7 +25,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_shadow_cull_cache: true,
   opt_meshopt_foliage_lods: true,
   opt_framegraph_post: true,
-  opt_dirty_uploads_anim_warmup: false,
+  opt_dirty_uploads_anim_warmup: true,
   opt_ktx2_asset_cache: false,
   opt_governor_ui_audio: false,
 };
