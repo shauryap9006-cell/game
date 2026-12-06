@@ -108,12 +108,16 @@ export class GameEngine {
   private autoQualityTimer = 0;
   private smoothFps = 60;
   private maxUserQuality: QualityPreset = 'high';
+  private userShadowsPref = true;
   private lowFpsStreak = 0;
   private highFpsStreak = 0;
   private appliedRenderScale = -1;
-  private appliedQuality: QualityPreset | null = null;
+  private appliedPostRenderScale = -1;
+  private appliedWorldQuality: QualityPreset | null = null;
+  private appliedPostQuality: QualityPreset | null = null;
   private appliedHero: HeroId | null = null;
-  private appliedShadows: boolean | null = null;
+  private appliedWorldShadows: boolean | null = null;
+  private appliedRendererShadows: boolean | null = null;
   private appliedMuted: boolean | null = null;
   private orbsCollected = 0;
   private wasGliding = false;
@@ -626,6 +630,9 @@ export class GameEngine {
       this.highFpsStreak = 0;
       this.settings.renderScale = preset === 'low' ? 0.75 : preset === 'medium' ? 0.9 : preset === 'high' ? 1.0 : 1.25;
       this.settings.shadows = preset !== 'low';
+      this.userShadowsPref = this.settings.shadows;
+    } else if (partial.shadows !== undefined) {
+      this.userShadowsPref = partial.shadows;
     }
     if (partial.timeOfDay !== undefined && this.worldReady && PERF_FLAGS.opt_shadow_cull_cache) {
       this.world.sky.invalidateShadows();
@@ -650,8 +657,9 @@ export class GameEngine {
   }
 
   private applySettings(s: GameSettings, isGovernorAdjust = false): void {
-    if (!isGovernorAdjust && this.appliedQuality === null) {
+    if (!isGovernorAdjust && this.appliedWorldQuality === null) {
       this.maxUserQuality = s.quality;
+      this.userShadowsPref = s.shadows;
     }
 
     const useDeltaApply = PERF_FLAGS.opt_governor_ui_audio;
@@ -662,16 +670,21 @@ export class GameEngine {
     if (!useDeltaApply || Math.abs(this.appliedRenderScale - pr) > 1e-4) {
       this.renderer.setPixelRatio(pr);
       this.renderer.setSize(width, height);
-      this.post?.setSize(width, height, pr);
       this.appliedRenderScale = pr;
+    }
+    if (this.post && (!useDeltaApply || Math.abs(this.appliedPostRenderScale - pr) > 1e-4)) {
+      this.post.setSize(width, height, pr);
+      this.appliedPostRenderScale = pr;
     }
 
     if (this.worldReady) {
-      if (!useDeltaApply || this.appliedShadows !== s.shadows) {
+      if (!useDeltaApply || this.appliedWorldShadows !== s.shadows) {
         this.world.sky.setShadowsEnabled(s.shadows, this.isSoftwareGl);
+        this.appliedWorldShadows = s.shadows;
       }
-      if (!useDeltaApply || this.appliedQuality !== s.quality) {
+      if (!useDeltaApply || this.appliedWorldQuality !== s.quality) {
         this.world.setGrassDensity(s.quality);
+        this.appliedWorldQuality = s.quality;
       }
       if (!useDeltaApply || this.appliedHero !== s.hero) {
         this.world.setHeroModel(s.hero);
@@ -680,18 +693,18 @@ export class GameEngine {
       }
     }
 
-    if (!useDeltaApply || this.appliedShadows !== s.shadows) {
+    if (!useDeltaApply || this.appliedRendererShadows !== s.shadows) {
       this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
       if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
         this.renderer.shadowMap.needsUpdate = true;
       }
-      this.appliedShadows = s.shadows;
+      this.appliedRendererShadows = s.shadows;
     }
 
     this.shared.uShimmerStrength.value = s.painterlyIntensity;
-    if (!useDeltaApply || this.appliedQuality !== s.quality) {
-      this.post?.setQuality(s.quality);
-      this.appliedQuality = s.quality;
+    if (this.post && (!useDeltaApply || this.appliedPostQuality !== s.quality)) {
+      this.post.setQuality(s.quality);
+      this.appliedPostQuality = s.quality;
     }
     this.post?.setPainterlyIntensity(s.painterlyIntensity);
 
@@ -788,7 +801,8 @@ export class GameEngine {
     const dt = this.benchMode ? FIXED_DT : Math.min(rawDt, 0.05);
 
     if (!this.benchMode && !this.isSoftwareGl && this.mode === 'playing') {
-      this.smoothFps = this.smoothFps * 0.94 + (1 / rawDt) * 0.06;
+      const clampedFpsDt = Math.max(0.008, Math.min(rawDt, 0.25));
+      this.smoothFps = this.smoothFps * 0.94 + (1 / clampedFpsDt) * 0.06;
       this.autoQualityTimer += dt;
       if (PERF_FLAGS.opt_governor_ui_audio) {
         if (this.autoQualityTimer > 4.0) {
@@ -804,7 +818,7 @@ export class GameEngine {
               const nextQ = order[curIdx - 1];
               this.settings.quality = nextQ;
               this.settings.renderScale = nextQ === 'low' ? 0.75 : nextQ === 'medium' ? 0.9 : 1.0;
-              this.settings.shadows = nextQ !== 'low';
+              this.settings.shadows = this.userShadowsPref && nextQ !== 'low';
               this.applySettings(this.settings, true);
               this.callbacks.onSettingsChange({ ...this.settings });
             }
@@ -816,7 +830,7 @@ export class GameEngine {
               const nextQ = order[curIdx + 1];
               this.settings.quality = nextQ;
               this.settings.renderScale = nextQ === 'medium' ? 0.9 : nextQ === 'high' ? 1.0 : 1.25;
-              this.settings.shadows = true;
+              this.settings.shadows = this.userShadowsPref;
               this.applySettings(this.settings, true);
               this.callbacks.onSettingsChange({ ...this.settings });
             }

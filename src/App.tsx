@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createEmptyMaterials } from './core/inventory';
 import {
   BIOME_LABELS,
+  BlueprintKind,
   DEFAULT_SETTINGS,
   GameMode,
   GameSettings,
   HERO_OPTIONS,
   HeroId,
+  HotbarSlotId,
   HudSnapshot,
   LoadingProgress,
 } from './core/types';
@@ -119,6 +121,27 @@ export default function App() {
     engineRef.current?.startGame(true);
   };
 
+  const hudCallbacks = useMemo(
+    () => ({
+      onTouchMove: (x: number, z: number, sprint: boolean) => engineRef.current?.setTouchMovement(x, z, sprint),
+      onTouchLook: (dx: number, dy: number) => engineRef.current?.addTouchLook(dx, dy),
+      onTouchJump: (pressed: boolean) => engineRef.current?.triggerTouchJump(pressed),
+      onTouchInteract: () => engineRef.current?.triggerTouchInteract(),
+      onTouchAttack: () => engineRef.current?.triggerTouchAttack(),
+      onSelectSlot: (s: HotbarSlotId) => engineRef.current?.selectHotbarSlot(s),
+      onSelectBlueprint: (k: BlueprintKind) => engineRef.current?.selectBlueprint(k),
+      onRotateBlueprint: () => engineRef.current?.rotateGhost(),
+      onToggleInventory: () => engineRef.current?.toggleInventoryModal(),
+      onUseTonic: () => engineRef.current?.useHealingTonic(),
+      onCycleHero: () => engineRef.current?.cycleHero(),
+      onToggleMute: () => engineRef.current?.toggleMute(),
+      onOpenMap: () => engineRef.current?.toggleWorldMap(),
+      onEnterPhotoMode: () => engineRef.current?.togglePhotoMode(),
+      onPause: () => engineRef.current?.pauseGame(),
+    }),
+    []
+  );
+
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#182032]">
       <div ref={canvasMountRef} className="absolute inset-0 h-full w-full" />
@@ -139,21 +162,7 @@ export default function App() {
           heroId={settings.hero}
           muted={settings.muted}
           toast={toast}
-          onTouchMove={(x, z, sprint) => engineRef.current?.setTouchMovement(x, z, sprint)}
-          onTouchLook={(dx, dy) => engineRef.current?.addTouchLook(dx, dy)}
-          onTouchJump={(pressed) => engineRef.current?.triggerTouchJump(pressed)}
-          onTouchInteract={() => engineRef.current?.triggerTouchInteract()}
-          onTouchAttack={() => engineRef.current?.triggerTouchAttack()}
-          onSelectSlot={(s) => engineRef.current?.selectHotbarSlot(s)}
-          onSelectBlueprint={(k) => engineRef.current?.selectBlueprint(k)}
-          onRotateBlueprint={() => engineRef.current?.rotateGhost()}
-          onToggleInventory={() => engineRef.current?.toggleInventoryModal()}
-          onUseTonic={() => engineRef.current?.useHealingTonic()}
-          onCycleHero={() => engineRef.current?.cycleHero()}
-          onToggleMute={() => engineRef.current?.toggleMute()}
-          onOpenMap={() => engineRef.current?.toggleWorldMap()}
-          onEnterPhotoMode={() => engineRef.current?.togglePhotoMode()}
-          onPause={() => engineRef.current?.pauseGame()}
+          {...hudCallbacks}
         />
       )}
 
