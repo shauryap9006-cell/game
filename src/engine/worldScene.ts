@@ -195,6 +195,9 @@ export class WorldScene {
   ): void {
     this.sky.update(timeOfDay, cameraPos, heroPos, scene);
     shared.uHeroPos.value.copy(heroPos);
+    if (PERF_FLAGS.opt_meshopt_foliage_lods) {
+      this.trees.updateLOD(cameraPos);
+    }
   }
 
   public updateSimulation(
@@ -229,6 +232,9 @@ export class WorldScene {
 
     if (!params.isPlaying) {
       this.sky.update(settings.timeOfDay, params.cameraPos, params.heroPos, scene);
+    }
+    if (PERF_FLAGS.opt_meshopt_foliage_lods) {
+      this.trees.updateLOD(params.cameraPos);
     }
 
     this.water.update(params.simTime, params.cameraPos);

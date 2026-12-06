@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import type { DisposableBag } from './sharedMesh';
 
 const _invRoot = new THREE.Matrix4();
@@ -114,11 +115,18 @@ export function consolidateStaticMeshesByMaterial(
       prepared.push(g);
     }
 
-    const merged = mergeGeometries(prepared, false);
+    const rawMerged = mergeGeometries(prepared, false);
     for (let i = 0; i < prepared.length; i++) {
       prepared[i].dispose();
     }
-    if (!merged) continue;
+    if (!rawMerged) continue;
+
+    let merged = rawMerged;
+    if (PERF_FLAGS.opt_meshopt_foliage_lods) {
+      const dedup = mergeVertices(rawMerged, 1e-4);
+      rawMerged.dispose();
+      merged = dedup;
+    }
 
     merged.computeBoundingSphere();
     bag.add(merged);

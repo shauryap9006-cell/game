@@ -426,7 +426,9 @@ function buildFlowerPrototype(species: FlowerSpecies): {
     // Delicate outer anther ring around the domed pollen cushion
     for (let a = 0; a < 8; a++) {
       const ang = (a / 8) * Math.PI * 2;
-      const anther = new THREE.SphereGeometry(0.011, 4, 2);
+      const anther = PERF_FLAGS.opt_meshopt_foliage_lods
+        ? new THREE.OctahedronGeometry(0.011, 0)
+        : new THREE.SphereGeometry(0.011, 4, 2);
       placeGeometry(anther, {
         pos: [headPos[0] + Math.cos(ang) * 0.048, headPos[1] + 0.022, headPos[2] + Math.sin(ang) * 0.048],
       });
@@ -601,7 +603,9 @@ function buildFlowerPrototype(species: FlowerSpecies): {
       });
       petalParts.push(bell);
 
-      const stamen = new THREE.SphereGeometry(0.015, 4, 2);
+      const stamen = PERF_FLAGS.opt_meshopt_foliage_lods
+        ? new THREE.OctahedronGeometry(0.015, 0)
+        : new THREE.SphereGeometry(0.015, 4, 2);
       placeGeometry(stamen, {
         pos: [ba.pos[0], ba.pos[1] - 0.065 * ba.scale, ba.pos[2]],
       });
@@ -665,7 +669,9 @@ function buildFlowerPrototype(species: FlowerSpecies): {
       // Protruding floret anther pips along mid-spike
       for (let pip = 0; pip < 3; pip++) {
         const pAng = pip * 2.1 + st.x * 12;
-        const bead = new THREE.SphereGeometry(0.013, 4, 2);
+        const bead = PERF_FLAGS.opt_meshopt_foliage_lods
+          ? new THREE.OctahedronGeometry(0.013, 0)
+          : new THREE.SphereGeometry(0.013, 4, 2);
         placeGeometry(bead, {
           pos: [st.x * 0.9 + Math.cos(pAng) * 0.030, topY + 0.03 + pip * 0.045, st.z * 0.9 + Math.sin(pAng) * 0.030],
         });
@@ -772,7 +778,9 @@ function buildFlowerPrototype(species: FlowerSpecies): {
 
     for (let a = 0; a < 6; a++) {
       const ang = (a / 6) * Math.PI * 2;
-      const pip = new THREE.SphereGeometry(0.013, 4, 2);
+      const pip = PERF_FLAGS.opt_meshopt_foliage_lods
+        ? new THREE.OctahedronGeometry(0.013, 0)
+        : new THREE.SphereGeometry(0.013, 4, 2);
       placeGeometry(pip, {
         pos: [headPos[0] + Math.cos(ang) * 0.048, headPos[1] + 0.045, headPos[2] + Math.sin(ang) * 0.048],
       });
@@ -1514,8 +1522,8 @@ export class ForestUndergrowth {
     }
   }
 
-  private createGrassTuftGeometry(bladeCount: number, segments: 2 | 3): THREE.BufferGeometry {
-    // Slender, taller curved meadow tussock parametrized across foreground (3-seg) & carpet (2-seg) tiers
+  private createGrassTuftGeometry(bladeCount: number, segments: 1 | 2 | 3): THREE.BufferGeometry {
+    // Slender, taller curved meadow tussock parametrized across foreground (2/3-seg) & distant carpet (1/2-seg) tiers
     const blades: THREE.BufferGeometry[] = [];
     for (let i = 0; i < bladeCount; i++) {
       const isUnder = i % 4 === 0;
@@ -1547,7 +1555,7 @@ export class ForestUndergrowth {
         geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
         geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
         geo.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6]);
-      } else {
+      } else if (segments === 2) {
         const w1 = w0 * 0.56;
         const positions = new Float32Array([
           -w0, 0, 0,
@@ -1560,6 +1568,16 @@ export class ForestUndergrowth {
         geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
         geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
         geo.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4]);
+      } else {
+        const positions = new Float32Array([
+          -w0, 0, 0,
+           w0, 0, 0,
+            0, h * 0.98, curveZ * 0.85,
+        ]);
+        const uvs = new Float32Array([0.0, 0.0, 1.0, 0.0, 0.5, 1.0]);
+        geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+        geo.setIndex([0, 1, 2]);
       }
       geo.rotateX((i % 2 === 0 ? 1 : -1) * 0.07 + (i % 3) * 0.032);
       geo.rotateY((i / bladeCount) * Math.PI * 2 + i * 0.78);
@@ -1592,8 +1610,9 @@ export class ForestUndergrowth {
 
       // Tapered curved frond rib (rachis)
       const pts = [0, 0.32, 0.66, 1.0].map((t) => frondCurvePoint(t, height, reach, yaw));
+      const useLod = PERF_FLAGS.opt_meshopt_foliage_lods;
       stemParts.push(
-        createTaperedTubeGeometry(pts, 6, 4, (t) => THREE.MathUtils.lerp(0.017, 0.004, t), 1.5)
+        createTaperedTubeGeometry(pts, 6, useLod ? 3 : 4, (t) => THREE.MathUtils.lerp(0.017, 0.004, t), 1.5)
       );
 
       // Paired angled feather leaflets (pinnae) along the arched rachis
@@ -1882,7 +1901,7 @@ export class ForestUndergrowth {
           const leaf = createBotanicalLeafGeometry({
             width: 0.28,
             length: 0.36,
-            segsW: 2,
+            segsW: PERF_FLAGS.opt_meshopt_foliage_lods ? 1 : 2,
             segsH: 2,
             archZ: 0.11,
             archDrop: 0.18,
@@ -2103,7 +2122,7 @@ export class ForestUndergrowth {
           new THREE.Vector2(0.39, 0.92),
           new THREE.Vector2(0.38, 0.82),
         ],
-        20,
+        PERF_FLAGS.opt_meshopt_foliage_lods ? 14 : 20,
         0.075,
         7
       ),
@@ -2402,7 +2421,11 @@ export class ForestUndergrowth {
 
   private buildCottageAndMeadowProps(rng: SeededRandom, shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
     // A. Ribbed multi-lobe heirloom pumpkins with woody stem + twisted curly green tendril vines & leaves
-    const pumpkinBodyGeo = new THREE.SphereGeometry(0.41, 22, 12);
+    const pumpkinBodyGeo = new THREE.SphereGeometry(
+      0.41,
+      PERF_FLAGS.opt_meshopt_foliage_lods ? 14 : 22,
+      PERF_FLAGS.opt_meshopt_foliage_lods ? 8 : 12
+    );
     const pp = pumpkinBodyGeo.attributes.position as THREE.BufferAttribute;
     for (let v = 0; v < pp.count; v++) {
       const vx = pp.getX(v);

@@ -668,7 +668,18 @@ export class PaintedWaterSystem {
       })
     );
 
-    const padGeo = this.bag.add(new THREE.CylinderGeometry(0.65, 0.65, 0.04, 24, 1, false, 0, Math.PI * 1.84));
+    const padGeo = this.bag.add(
+      new THREE.CylinderGeometry(
+        0.65,
+        0.65,
+        0.04,
+        PERF_FLAGS.opt_meshopt_foliage_lods ? 14 : 24,
+        1,
+        false,
+        0,
+        Math.PI * 1.84
+      )
+    );
     const lotusParts: THREE.BufferGeometry[] = [];
     for (let ring = 0; ring < 2; ring++) {
       const petals = ring === 0 ? 8 : 6;
@@ -677,7 +688,11 @@ export class PaintedWaterSystem {
       const scale = ring === 0 ? 1.0 : 0.78;
       for (let p = 0; p < petals; p++) {
         const ang = (p / petals) * Math.PI * 2 + ring * 0.35;
-        const pet = new THREE.SphereGeometry(0.11 * scale, 8, 6);
+        const pet = new THREE.SphereGeometry(
+          0.11 * scale,
+          PERF_FLAGS.opt_meshopt_foliage_lods ? 6 : 8,
+          PERF_FLAGS.opt_meshopt_foliage_lods ? 4 : 6
+        );
         pet.scale(0.55, 1.35, 0.25);
         pet.translate(0, 0.10 * scale, 0);
         pet.rotateX(tilt);

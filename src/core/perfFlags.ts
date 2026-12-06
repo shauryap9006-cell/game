@@ -23,7 +23,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_draw_batching_culling: true,
   opt_baked_brush_derivatives: true,
   opt_shadow_cull_cache: true,
-  opt_meshopt_foliage_lods: false,
+  opt_meshopt_foliage_lods: true,
   opt_framegraph_post: false,
   opt_dirty_uploads_anim_warmup: false,
   opt_ktx2_asset_cache: false,
