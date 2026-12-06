@@ -19,7 +19,7 @@ export interface PerfFlags {
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
-  opt_height_spatial_worker: false,
+  opt_height_spatial_worker: true,
   opt_draw_batching_culling: false,
   opt_baked_brush_derivatives: false,
   opt_shadow_cull_cache: false,

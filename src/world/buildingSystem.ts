@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SurvivalInventory } from '../core/inventory';
 import { BlueprintKind, StashedBuildingHud } from '../core/types';
 import { CylinderObstacle } from '../physics/controller';
+import { SpatialHash2D } from '../utils/spatialGrid';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
@@ -63,6 +64,7 @@ export class BuildingWorldManager {
   public ghostLastYaw = 0;
   private ghostSnappedOwner?: string;
   private nextBuildingId = 1;
+  private readonly placedRecordsCache: PlacedStructureRecord[] = [];
   private readonly shared: SharedPainterlyUniforms;
   private readonly brushes: BrushTextureSet;
 
@@ -178,12 +180,23 @@ export class BuildingWorldManager {
     return { visual: fallback, flameMesh: null };
   }
 
+  public getPlacedRecords(): readonly PlacedStructureRecord[] {
+    if (this.placedRecordsCache.length !== this.placed.length) {
+      this.placedRecordsCache.length = 0;
+      for (let i = 0; i < this.placed.length; i++) {
+        this.placedRecordsCache.push(this.placed[i].record);
+      }
+    }
+    return this.placedRecordsCache;
+  }
+
   public updateGhostPreview(
     active: boolean,
     kind: BlueprintKind,
     heroPos: THREE.Vector3,
     heroYaw: number,
-    obstacles: readonly CylinderObstacle[]
+    obstacles: readonly CylinderObstacle[],
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): void {
     this.ghostGroup.visible = active;
     if (!active) return;
@@ -210,8 +223,8 @@ export class BuildingWorldManager {
     const rawZ = heroPos.z - Math.cos(heroYaw) * dist;
     const rawYaw = heroYaw + Math.PI + this.ghostYawOffset;
 
-    const existingRecords = this.placed.map((p) => p.record);
-    const check = validateBuildingPlacement(kind, rawX, rawZ, rawYaw, existingRecords, obstacles);
+    const existingRecords = this.getPlacedRecords();
+    const check = validateBuildingPlacement(kind, rawX, rawZ, rawYaw, existingRecords, obstacles, obstacleGrid);
 
     this.ghostLastValid = check.valid;
     this.ghostLastReason = check.reason;
@@ -234,7 +247,8 @@ export class BuildingWorldManager {
   public placeActiveGhost(
     kind: BlueprintKind,
     inventory: SurvivalInventory,
-    obstacles: CylinderObstacle[]
+    obstacles: CylinderObstacle[],
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): { ok: boolean; message: string } {
     if (!this.ghostLastValid) {
       return { ok: false, message: this.ghostLastReason ?? 'Cannot place here.' };
@@ -287,7 +301,10 @@ export class BuildingWorldManager {
 
     this.group.add(mount);
     this.placed.push({ record, mount, light, flameMesh: built.flameMesh });
-    obstacles.push({ x: record.x, z: record.z, radius: record.colliderRadius });
+    this.placedRecordsCache.push(record);
+    const addedObs = { x: record.x, z: record.z, radius: record.colliderRadius };
+    obstacles.push(addedObs);
+    obstacleGrid?.insert(addedObs);
 
     return {
       ok: true,

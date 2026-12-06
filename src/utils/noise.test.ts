@@ -17,6 +17,7 @@ import {
   getSkyBridgeY,
   getStreamCenterX,
   getTerrainHeight,
+  getTerrainHeightFast,
   getTerrainNormal,
   getWalkableHeight,
   sampleBiomeWeights,
@@ -123,6 +124,16 @@ test('Dry valleys outside waterways stay safely above WATER_LEVEL with zero trap
           `dry terrain (${x}, ${z}) dipped too low: height=${s.height}, streamMask=${s.streamMask}`
         );
       }
+    }
+  }
+});
+
+test('getTerrainHeightFast matches full sampleTerrain().height within floating-point zero', () => {
+  for (let x = -380; x <= 380; x += 40) {
+    for (let z = -380; z <= 380; z += 40) {
+      const fast = getTerrainHeightFast(x, z);
+      const full = sampleTerrain(x, z).height;
+      assert.ok(Math.abs(fast - full) < 1e-12, `mismatch at (${x},${z}): ${fast} vs ${full}`);
     }
   }
 });

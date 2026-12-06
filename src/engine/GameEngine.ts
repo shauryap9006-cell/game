@@ -890,13 +890,19 @@ export class GameEngine {
       this.activeBlueprint,
       this._heroPos,
       stNow.yaw,
-      this.world.obstacles
+      this.world.obstacles,
+      this.world.obstacleGrid
     );
 
     // Primary swing / harvest / build action (Left-Click / F)
     if (inp.attackJustPressed && this.attackCooldown <= 0) {
       if (this.activeSlot === 4) {
-        const res = this.world.buildings.placeActiveGhost(this.activeBlueprint, this.inventory, this.world.obstacles);
+        const res = this.world.buildings.placeActiveGhost(
+          this.activeBlueprint,
+          this.inventory,
+          this.world.obstacles,
+          this.world.obstacleGrid
+        );
         if (res.ok) {
           this.world.hero.triggerAction('pickup', 0.35);
           this.sound.playBuildHammer();
@@ -1030,7 +1036,10 @@ export class GameEngine {
           crouchHeld: inp.crouchHeld,
           crouchJustPressed: crouchEdge,
         },
-        this.world.obstacles
+        this.world.obstacles,
+        undefined,
+        undefined,
+        this.world.obstacleGrid
       );
       jumpEdge = false;
       crouchEdge = false;
@@ -1073,7 +1082,8 @@ export class GameEngine {
       inp.lookDeltaX,
       inp.lookDeltaY,
       inp.zoomDelta,
-      this.world.allTrees
+      this.world.allTrees,
+      this.world.treeGrid
     );
 
     const simRes = this.world.updateSimulation(this.scene, this.shared, this.wind, this.settings, {

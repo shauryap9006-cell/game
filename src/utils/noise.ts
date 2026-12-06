@@ -1,3 +1,4 @@
+import { PERF_FLAGS } from '../core/perfFlags';
 import { BiomeId, LandmarkInfo, SurfaceType, UpdraftZone } from '../core/types';
 import { clamp, lerp, smoothstep } from './random';
 
@@ -261,6 +262,19 @@ export function getStreamCenterX(z: number): number {
 }
 
 export function sampleBiomeWeights(x: number, z: number): BiomeWeights {
+  return sampleBiomeWeightsInto(x, z, {
+    meadow: 1,
+    emerald: 0,
+    autumn: 0,
+    mystical: 0,
+    lavender: 0,
+    highland: 0,
+    sakura: 0,
+    dominant: 'meadow',
+  });
+}
+
+export function sampleBiomeWeightsInto(x: number, z: number, out: BiomeWeights): BiomeWeights {
   const n1 = biomeNoiseA.fbm(x * 0.009, z * 0.009, 3);
   const n2 = biomeNoiseB.fbm(x * 0.009 + 19.3, z * 0.009 - 7.1, 3);
 
@@ -288,7 +302,6 @@ export function sampleBiomeWeights(x: number, z: number): BiomeWeights {
   const dLog = Math.hypot(x - 34, z - 24);
   const autumnBoost = (1 - smoothstep(12, 36, dLog)) * 1.3;
 
-  // 3 Outer Expanded Biomes
   const dLav = Math.hypot(x - -210, z - 175);
   const lavenderRaw =
     smoothstep(-65, -135, x) * smoothstep(55, 125, z) * 1.65 +
@@ -317,37 +330,52 @@ export function sampleBiomeWeights(x: number, z: number): BiomeWeights {
   const wHighland = Math.max(0.0005, Math.pow(Math.max(0, highlandRaw), 2.3));
   const wSakura = Math.max(0.0005, Math.pow(Math.max(0, sakuraRaw), 2.3));
 
-  const sum = wMeadow + wEmerald + wAutumn + wMystical + wLavender + wHighland + wSakura;
-  const meadow = wMeadow / sum;
-  const emerald = wEmerald / sum;
-  const autumn = wAutumn / sum;
-  const mystical = wMystical / sum;
-  const lavender = wLavender / sum;
-  const highland = wHighland / sum;
-  const sakura = wSakura / sum;
+  const invSum = 1 / (wMeadow + wEmerald + wAutumn + wMystical + wLavender + wHighland + wSakura);
+  const meadow = wMeadow * invSum;
+  const emerald = wEmerald * invSum;
+  const autumn = wAutumn * invSum;
+  const mystical = wMystical * invSum;
+  const lavender = wLavender * invSum;
+  const highland = wHighland * invSum;
+  const sakura = wSakura * invSum;
 
-  const entries: Array<[BiomeId, number]> = [
-    ['meadow', meadow],
-    ['emerald', emerald],
-    ['autumn', autumn],
-    ['mystical', mystical],
-    ['lavender', lavender],
-    ['highland', highland],
-    ['sakura', sakura],
-  ];
   let dominant: BiomeId = 'meadow';
-  let best = -1;
-  for (const [id, weight] of entries) {
-    if (weight > best) {
-      best = weight;
-      dominant = id;
-    }
-  }
+  let best = meadow;
+  if (emerald > best) { best = emerald; dominant = 'emerald'; }
+  if (autumn > best) { best = autumn; dominant = 'autumn'; }
+  if (mystical > best) { best = mystical; dominant = 'mystical'; }
+  if (lavender > best) { best = lavender; dominant = 'lavender'; }
+  if (highland > best) { best = highland; dominant = 'highland'; }
+  if (sakura > best) { dominant = 'sakura'; }
 
-  return { meadow, emerald, autumn, mystical, lavender, highland, sakura, dominant };
+  out.meadow = meadow;
+  out.emerald = emerald;
+  out.autumn = autumn;
+  out.mystical = mystical;
+  out.lavender = lavender;
+  out.highland = highland;
+  out.sakura = sakura;
+  out.dominant = dominant;
+  return out;
 }
 
-export function sampleTerrain(x: number, z: number): TerrainSample {
+interface HeightCoreScratch {
+  height: number;
+  dCliff: number;
+  rimT: number;
+  waterCarve: number;
+  pathMask: number;
+}
+
+const _heightCore: HeightCoreScratch = {
+  height: 0,
+  dCliff: 0,
+  rimT: 0,
+  waterCarve: 0,
+  pathMask: 0,
+};
+
+function computeHeightCoreInto(x: number, z: number, out: HeightCoreScratch): void {
   const distFromOrigin = Math.hypot(x, z);
 
   const broadHills = heightNoise.fbm(x * 0.0075, z * 0.0075, 4, 2.05, 0.48) * 11.5;
@@ -446,7 +474,38 @@ export function sampleTerrain(x: number, z: number): TerrainSample {
     height -= microRipple * pathMask * 0.75;
   }
 
-  const biome = sampleBiomeWeights(x, z);
+  out.height = height;
+  out.dCliff = dCliff;
+  out.rimT = rimT;
+  out.waterCarve = waterCarve;
+  out.pathMask = pathMask;
+}
+
+export function createTerrainSampleScratch(): TerrainSample {
+  return {
+    height: 0,
+    biome: {
+      meadow: 1,
+      emerald: 0,
+      autumn: 0,
+      mystical: 0,
+      lavender: 0,
+      highland: 0,
+      sakura: 0,
+      dominant: 'meadow',
+    },
+    pathMask: 0,
+    streamMask: 0,
+    leafLitterMask: 0,
+    rockiness: 0,
+    surface: 'grass',
+  };
+}
+
+export function sampleTerrainInto(x: number, z: number, out: TerrainSample): TerrainSample {
+  computeHeightCoreInto(x, z, _heightCore);
+  const { height, dCliff, rimT, waterCarve, pathMask } = _heightCore;
+  const biome = sampleBiomeWeightsInto(x, z, out.biome);
 
   const cliffRock = 1 - smoothstep(8, 20, dCliff);
   const rockNoise = detailNoise.noise2D(x * 0.05, z * 0.05) * 0.5 + 0.5;
@@ -480,18 +539,39 @@ export function sampleTerrain(x: number, z: number): TerrainSample {
     surface = 'leaves';
   }
 
-  return {
-    height,
-    biome,
-    pathMask,
-    streamMask: waterCarve,
-    leafLitterMask,
-    rockiness,
-    surface,
-  };
+  out.height = height;
+  out.pathMask = pathMask;
+  out.streamMask = waterCarve;
+  out.leafLitterMask = leafLitterMask;
+  out.rockiness = rockiness;
+  out.surface = surface;
+  return out;
 }
 
+export function sampleTerrain(x: number, z: number): TerrainSample {
+  const s = createTerrainSampleScratch();
+  return sampleTerrainInto(x, z, s);
+}
+
+export function getTerrainHeightFast(x: number, z: number): number {
+  computeHeightCoreInto(x, z, _heightCore);
+  return _heightCore.height;
+}
+
+export function getSurfaceFast(x: number, z: number): SurfaceType {
+  computeHeightCoreInto(x, z, _heightCore);
+  if (_heightCore.height < WATER_LEVEL + 0.08) return 'water';
+  if (_heightCore.pathMask > 0.45) return 'dirt';
+  return sampleTerrainInto(x, z, _surfaceScratch).surface;
+}
+
+const _surfaceScratch = createTerrainSampleScratch();
+
 export function getTerrainHeight(x: number, z: number): number {
+  if (PERF_FLAGS.opt_height_spatial_worker) {
+    computeHeightCoreInto(x, z, _heightCore);
+    return _heightCore.height;
+  }
   return sampleTerrain(x, z).height;
 }
 
@@ -504,27 +584,35 @@ export function getBridgeDeckY(x: number, z: number): number {
   return WATER_LEVEL + 0.42 + Math.sin(clampedT * Math.PI) * BRIDGE_ARCH_HEIGHT;
 }
 
+let _cachedCreekStones: Array<{ x: number; z: number }> | null = null;
 export function getCreekSteppingStoneCoords(): Array<{ x: number; z: number }> {
-  const cx = getStreamCenterX(STEPPING_STONE_Z);
-  const stones: Array<{ x: number; z: number }> = [];
-  for (let s = -3; s <= 3; s++) {
-    stones.push({
-      x: cx + s * 2.05,
-      z: STEPPING_STONE_Z + Math.sin(s * 1.1) * 0.85,
-    });
+  if (!_cachedCreekStones) {
+    const cx = getStreamCenterX(STEPPING_STONE_Z);
+    const stones: Array<{ x: number; z: number }> = [];
+    for (let s = -3; s <= 3; s++) {
+      stones.push({
+        x: cx + s * 2.05,
+        z: STEPPING_STONE_Z + Math.sin(s * 1.1) * 0.85,
+      });
+    }
+    _cachedCreekStones = stones;
   }
-  return stones;
+  return _cachedCreekStones;
 }
 
+let _cachedSakuraStones: Array<{ x: number; z: number }> | null = null;
 export function getSakuraCausewayStoneCoords(): Array<{ x: number; z: number }> {
-  const stones: Array<{ x: number; z: number }> = [];
-  for (let i = 0; i < 9; i++) {
-    stones.push({
-      x: 207.8 + i * 4.05,
-      z: LAKE_CENTER_Z + Math.sin(i * 0.95) * 0.9,
-    });
+  if (!_cachedSakuraStones) {
+    const stones: Array<{ x: number; z: number }> = [];
+    for (let i = 0; i < 9; i++) {
+      stones.push({
+        x: 207.8 + i * 4.05,
+        z: LAKE_CENTER_Z + Math.sin(i * 0.95) * 0.9,
+      });
+    }
+    _cachedSakuraStones = stones;
   }
-  return stones;
+  return _cachedSakuraStones;
 }
 
 export function getSteppingStoneY(x: number, z: number): number {

@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { CylinderObstacle } from '../physics/controller';
 import { createConfiguredGltfLoader } from '../utils/gltfLoader';
 import { PLAYABLE_RADIUS, WATER_LEVEL, getWalkableHeight, sampleTerrain } from '../utils/noise';
 import { damp, wrapAngle } from '../utils/random';
+import { SpatialHash2D } from '../utils/spatialGrid';
+
+const _nearMonsterObstacles: CylinderObstacle[] = [];
 import { MonsterSpecies, PurifiedSanctuary } from './missions';
 import { VILLAGE_WELL_SANCTUARY } from './buildingSystem';
 import { PlacedStructureRecord } from './buildingCatalog';
@@ -558,7 +562,8 @@ export class MonsterManager {
       onDropLoot: (kind: DropVisualKind, amount: number, x: number, y: number, z: number) => void;
       onMissionKill: (missionId: string) => void;
       onMonsterAttackSound: (ranged: boolean) => void;
-    }
+    },
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): void {
     const nightActive = isNightSpawnWindow(timeOfDay);
     const dawnBurn = isDawnBurnWindow(timeOfDay);
@@ -756,8 +761,12 @@ export class MonsterManager {
 
         // Avoid stepping inside Sanctuary if hero stands right inside edge
         if (!this.isBlockedBySanctuary(nx, nz, buildings, purified).blocked) {
-          for (let k = 0; k < obstacles.length; k++) {
-            const ob = obstacles[k];
+          const nearObs =
+            PERF_FLAGS.opt_height_spatial_worker && obstacleGrid
+              ? obstacleGrid.queryRadius(nx, nz, 4.5, _nearMonsterObstacles)
+              : obstacles;
+          for (let k = 0; k < nearObs.length; k++) {
+            const ob = nearObs[k];
             const odx = nx - ob.x;
             const odz = nz - ob.z;
             const minD = ob.radius + 0.55;

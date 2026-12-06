@@ -1,3 +1,4 @@
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SurfaceType, UpdraftZone } from '../core/types';
 import {
   PLAYABLE_RADIUS,
@@ -6,12 +7,16 @@ import {
   getBridgeDeckY,
   getPierDeckY,
   getSkyBridgeY,
+  getSurfaceFast,
   getTerrainHeight,
   getTerrainNormal,
   getWalkableHeight,
   sampleTerrain,
 } from '../utils/noise';
 import { clamp, damp, wrapAngle } from '../utils/random';
+import { SpatialHash2D } from '../utils/spatialGrid';
+
+const _nearObstacles: CylinderObstacle[] = [];
 
 export interface CylinderObstacle {
   x: number;
@@ -166,7 +171,8 @@ export class HeroController {
     input: ControllerInput,
     obstacles: readonly CylinderObstacle[],
     heightFn: (x: number, z: number) => number = getWalkableHeight,
-    updraftZones: readonly UpdraftZone[] = WORLD_UPDRAFTS
+    updraftZones: readonly UpdraftZone[] = WORLD_UPDRAFTS,
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): ControllerState {
     const s = this.state;
     s.justJumped = false;
@@ -320,9 +326,14 @@ export class HeroController {
       }
     }
 
+    const activeObs =
+      PERF_FLAGS.opt_height_spatial_worker && obstacleGrid
+        ? obstacleGrid.queryRadius(nextX, nextZ, this.radius + 8, _nearObstacles)
+        : obstacles;
+
     for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < obstacles.length; i++) {
-        const ob = obstacles[i];
+      for (let i = 0; i < activeObs.length; i++) {
+        const ob = activeObs[i];
         const dx = nextX - ob.x;
         const dz = nextZ - ob.z;
         const minD = this.radius + ob.radius;
@@ -392,16 +403,19 @@ export class HeroController {
     s.slopeRoll = clamp(n.x * rightX + n.z * rightZ, -0.45, 0.45);
 
     // Report stone/wood surface cleanly on bridges, piers, and sky-bridges
-    if (
-      getBridgeDeckY(s.x, s.z) > getTerrainHeight(s.x, s.z) + 0.05 ||
-      getPierDeckY(s.x, s.z) > getTerrainHeight(s.x, s.z) + 0.05 ||
-      getSkyBridgeY(s.x, s.z) > getTerrainHeight(s.x, s.z) + 0.05
-    ) {
+    const onDeck = PERF_FLAGS.opt_height_spatial_worker
+      ? getBridgeDeckY(s.x, s.z) > rawFloorY + 0.05 ||
+        getPierDeckY(s.x, s.z) > rawFloorY + 0.05 ||
+        getSkyBridgeY(s.x, s.z) > rawFloorY + 0.05
+      : getBridgeDeckY(s.x, s.z) > getTerrainHeight(s.x, s.z) + 0.05 ||
+        getPierDeckY(s.x, s.z) > getTerrainHeight(s.x, s.z) + 0.05 ||
+        getSkyBridgeY(s.x, s.z) > getTerrainHeight(s.x, s.z) + 0.05;
+    if (onDeck) {
       s.surface = 'stone';
     } else if (s.isSwimming) {
       s.surface = 'water';
     } else {
-      s.surface = sampleTerrain(s.x, s.z).surface;
+      s.surface = PERF_FLAGS.opt_height_spatial_worker ? getSurfaceFast(s.x, s.z) : sampleTerrain(s.x, s.z).surface;
     }
 
     return s;

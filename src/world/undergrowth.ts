@@ -1,11 +1,11 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { GRASS_FRAGMENT_SHADER, GRASS_VERTEX_SHADER } from '../shaders/grass.glsl';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
 import {
-  BiomeWeights,
   LAKE_CENTER_X,
   LAKE_CENTER_Z,
   PLAYABLE_RADIUS,
@@ -17,6 +17,13 @@ import {
   sampleTerrain,
 } from '../utils/noise';
 import { SeededRandom } from '../utils/random';
+import type { WorkerChunkRequest, WorkerChunkResponse } from '../workers/undergrowthWorker';
+import {
+  FlowerSpecies,
+  buildFlowerChunkArrays,
+  buildGrassChunkArrays,
+  isInsideSiteFloors,
+} from './foliageChunkBuilder';
 import { StaticCylinderCollider } from './landmarks';
 import {
   DisposableBag,
@@ -27,16 +34,15 @@ import {
 import { MONUMENT_STRUCTURE_SITES, VILLAGE_STRUCTURE_SITES } from './villageStructures';
 
 const ALL_STRUCTURE_SITES = [...VILLAGE_STRUCTURE_SITES, ...MONUMENT_STRUCTURE_SITES];
+const ALL_STRUCTURE_FLOORS = new Float32Array(ALL_STRUCTURE_SITES.length * 3);
+for (let i = 0; i < ALL_STRUCTURE_SITES.length; i++) {
+  ALL_STRUCTURE_FLOORS[i * 3] = ALL_STRUCTURE_SITES[i].x;
+  ALL_STRUCTURE_FLOORS[i * 3 + 1] = ALL_STRUCTURE_SITES[i].z;
+  ALL_STRUCTURE_FLOORS[i * 3 + 2] = ALL_STRUCTURE_SITES[i].floorClearRadius;
+}
 
 function isInsideVillageFloor(x: number, z: number, pad = 0): boolean {
-  for (let i = 0; i < ALL_STRUCTURE_SITES.length; i++) {
-    const st = ALL_STRUCTURE_SITES[i];
-    const r = st.floorClearRadius + pad;
-    const dx = x - st.x;
-    const dz = z - st.z;
-    if (dx * dx + dz * dz < r * r) return true;
-  }
-  return false;
+  return isInsideSiteFloors(x, z, pad, ALL_STRUCTURE_FLOORS);
 }
 
 const GRASS_TIER_CONFIGS = [
@@ -47,77 +53,10 @@ const GRASS_TIER_CONFIGS = [
 const FLOWER_NEAR_TILE = 34;
 const FLOWER_FAR_TILE = 68;
 
-function createTileRng(tx: number, tz: number, salt: number): SeededRandom {
-  let h = (Math.imul(tx, 374761393) + Math.imul(tz, 668265263) + salt) | 0;
-  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
-  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-  const rng = new SeededRandom(((h ^ (h >>> 16)) >>> 0) || 1);
-  rng.next();
-  return rng;
-}
-
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
 const _normalOut = { x: 0, y: 1, z: 0 };
 const _white = new THREE.Color(0xffffff);
-
-const COL_MEADOW = new THREE.Color('#80b83a');
-const COL_EMERALD = new THREE.Color('#2f7841');
-const COL_AUTUMN = new THREE.Color('#c97a2e');
-const COL_MYSTICAL = new THREE.Color('#3b6e8c');
-const COL_LAVENDER = new THREE.Color('#7861ad');
-const COL_HIGHLAND = new THREE.Color('#5f8769');
-const COL_SAKURA = new THREE.Color('#88b36b');
-
-type FlowerSpecies = 'cosmos' | 'sunflower' | 'bluebell' | 'lavender' | 'poppy';
-
-const SPECIES_PALETTES: Record<FlowerSpecies, Record<BiomeWeights['dominant'], readonly number[]>> = {
-  cosmos: {
-    meadow: [0xf78bb2, 0xfff8ea, 0xffb3c8, 0xffd766, 0xf26d95],
-    emerald: [0xfff6e5, 0xf7b8d0, 0xffe48f, 0xd9f5d0],
-    autumn: [0xfff0d4, 0xf7a75c, 0xf27d52, 0xffcf6b],
-    mystical: [0xe6d4ff, 0x9ef0eb, 0xf5a8de, 0xfff2fc],
-    lavender: [0xf5e8ff, 0xe2a8f5, 0xfff7ee, 0xc79ef7],
-    highland: [0xf4f7ff, 0xc7dcff, 0xffe99c],
-    sakura: [0xffb7d5, 0xffe6f2, 0xf582b4, 0xfff6fa],
-  },
-  sunflower: {
-    meadow: [0xffc72c, 0xffda47, 0xf5a41d, 0xffb724],
-    emerald: [0xf5c838, 0xffe066, 0xe8a825],
-    autumn: [0xf59d1a, 0xeb7823, 0xffc736, 0xd9611e],
-    mystical: [0xf7d863, 0xffea8a],
-    lavender: [0xffd04d, 0xf7b63b],
-    highland: [0xffcf45, 0xf2b12e],
-    sakura: [0xffd459, 0xffe380],
-  },
-  bluebell: {
-    meadow: [0x5b89f7, 0x7aa4ff, 0x4b6ee3, 0x96b9ff],
-    emerald: [0x4c78f0, 0x6c96ff, 0x3b62d6, 0x8cb8ff],
-    autumn: [0x6a86e8, 0x8ca2f5],
-    mystical: [0x47f0df, 0x6bb0ff, 0x9978ff, 0x70f5ea],
-    lavender: [0x7685f7, 0x988cff, 0x6270e6],
-    highland: [0x6ca2ff, 0xa8caff, 0x5280e8],
-    sakura: [0x829eff, 0xb0b8ff],
-  },
-  lavender: {
-    meadow: [0x8c6be8, 0xa988f5, 0x7454cf],
-    emerald: [0x7f65d9, 0x9c82eb],
-    autumn: [0x8e67c9, 0xa67dd9],
-    mystical: [0x9f6ef5, 0xc78cff, 0x7c70f0],
-    lavender: [0x815ce6, 0xa67ff7, 0x6743c4, 0xc8a3ff, 0x946ef0],
-    highland: [0x8f74e0, 0xb294f2, 0x775cc7],
-    sakura: [0xb485ed, 0xd4a6fa, 0x996ee0],
-  },
-  poppy: {
-    meadow: [0xf24738, 0xff6e3b, 0xffc238, 0xeb3630, 0xfff0d1],
-    emerald: [0xed493b, 0xf7794a, 0xfff2dc],
-    autumn: [0xe8482c, 0xf57d27, 0xffb336, 0xc93524],
-    mystical: [0xf7edf7, 0xd696f2, 0xff9ec8],
-    lavender: [0xf77ca4, 0xffb8cf, 0xf55b6c],
-    highland: [0xf54e3d, 0xffda59, 0xf7f9ff, 0xff8247],
-    sakura: [0xff82a9, 0xffb5cb, 0xf75976, 0xfff2f7],
-  },
-};
 
 // Known pushable physics prop locations from physics/world.ts so static props never overlap them
 const PUSHABLE_PROP_EXCLUSIONS: ReadonlyArray<[number, number]> = [
@@ -135,6 +74,9 @@ interface GrassChunkSlot {
   mesh: THREE.InstancedMesh;
   tx: number;
   tz: number;
+  desiredTx: number;
+  desiredTz: number;
+  inFlightJobId: number;
   visibleCount: number;
 }
 
@@ -156,6 +98,9 @@ interface FlowerChunkSlot {
   centerInst: THREE.InstancedMesh;
   tx: number;
   tz: number;
+  desiredTx: number;
+  desiredTz: number;
+  inFlightJobId: number;
   visibleCount: number;
 }
 
@@ -841,31 +786,6 @@ function buildFlowerPrototype(species: FlowerSpecies): {
   };
 }
 
-function getSpeciesAffinity(species: FlowerSpecies, b: BiomeWeights): number {
-  switch (species) {
-    case 'cosmos':
-      return b.meadow * 1.0 + b.sakura * 1.0 + b.emerald * 0.62 + b.lavender * 0.45 + b.autumn * 0.42 + b.highland * 0.38 + b.mystical * 0.25;
-    case 'sunflower':
-      return b.meadow * 0.96 + b.autumn * 1.0 + b.highland * 0.42 + b.sakura * 0.24 + b.emerald * 0.16;
-    case 'bluebell':
-      return b.emerald * 1.0 + b.mystical * 1.0 + b.highland * 0.78 + b.meadow * 0.52 + b.lavender * 0.42 + b.sakura * 0.28;
-    case 'lavender':
-      return b.lavender * 1.0 + b.mystical * 0.66 + b.highland * 0.60 + b.meadow * 0.40 + b.sakura * 0.48;
-    case 'poppy':
-      return b.meadow * 0.92 + b.autumn * 0.95 + b.highland * 0.85 + b.sakura * 0.52 + b.emerald * 0.36 + b.lavender * 0.25 + b.mystical * 0.20;
-  }
-}
-
-/**
- * Rich painted forest undergrowth scaled for 1,200m exploration:
- * - Rolling 3-tier camera-centered grass carpet (42,000 dense tufts across 46m / 104m / 185m)
- * - 6,000 biome-tuned sculpted wildflowers across 5 species (cosmos, sunflower, bluebell, lavender, poppy)
- * - 960 arched multi-pinna serrated ferns, 220 shoreline cattails, 480 layered leaf-rosette bushes
- * - 320 moss-kissed layered faceted boulders, 65 hollow growth-ringed stumps with bracket fungi
- * - 340 glowing gilled woodland mushroom clusters + ground moss rings
- * - Handcrafted cottage & meadow props: ribbed pumpkins with curly tendril vines, coopered oak barrels
- *   with riveted iron hoops & bung, and slatted wooden crates with corner braces.
- */
 export class ForestUndergrowth {
   public readonly group = new THREE.Group();
   public readonly rockColliders: StaticCylinderCollider[] = [];
@@ -877,6 +797,13 @@ export class ForestUndergrowth {
   private grassDensityRatio = 1.0;
   private flowerDensityRatio = 1.0;
   private readonly mowPatches: Array<{ x: number; z: number; rSq: number; radius: number; expiresDay: number }> = [];
+  private mowPatchesPacked = new Float32Array(0);
+  private chunkWorker: Worker | null = null;
+  private nextWorkerJobId = 1;
+  private readonly completedChunkQueue: WorkerChunkResponse[] = [];
+  private _syncMatsScratch = new Float32Array(5500 * 16);
+  private _syncColAScratch = new Float32Array(5500 * 3);
+  private _syncColBScratch = new Float32Array(5500 * 3);
 
   // Rolling 5-species frustum-culled wildflower chunks (total 6,000 instances)
   private readonly flowerPools: FlowerSpeciesPool[] = [];
@@ -923,13 +850,22 @@ export class ForestUndergrowth {
       const totalSlots = cfg.grid * cfg.grid;
       for (let c = 0; c < totalSlots; c++) {
         const mesh = this.bag.add(new THREE.InstancedMesh(geo, this.grassMat, cfg.perChunk));
+        mesh.setColorAt(0, _white);
         mesh.frustumCulled = true;
         mesh.matrixAutoUpdate = false;
         mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(), cfg.tileSize);
         mesh.count = 0;
         mesh.visible = false;
         this.group.add(mesh);
-        chunks.push({ mesh, tx: 999999, tz: 999999, visibleCount: 0 });
+        chunks.push({
+          mesh,
+          tx: 999999,
+          tz: 999999,
+          desiredTx: 999999,
+          desiredTz: 999999,
+          inFlightJobId: 0,
+          visibleCount: 0,
+        });
       }
       this.grassTiers.push({
         grid: cfg.grid,
@@ -986,6 +922,8 @@ export class ForestUndergrowth {
       const stemInst = this.bag.add(new THREE.InstancedMesh(stemGeo, stemMat, perChunk));
       const petalInst = this.bag.add(new THREE.InstancedMesh(petalGeo, petalMat, perChunk));
       const centerInst = this.bag.add(new THREE.InstancedMesh(centerGeo, centerMat, perChunk));
+      stemInst.setColorAt(0, _white);
+      petalInst.setColorAt(0, _white);
       for (const m of [stemInst, petalInst, centerInst]) {
         m.frustumCulled = true;
         m.matrixAutoUpdate = false;
@@ -994,7 +932,17 @@ export class ForestUndergrowth {
         m.visible = false;
       }
       this.group.add(stemInst, petalInst, centerInst);
-      chunks.push({ stemInst, petalInst, centerInst, tx: 999999, tz: 999999, visibleCount: 0 });
+      chunks.push({
+        stemInst,
+        petalInst,
+        centerInst,
+        tx: 999999,
+        tz: 999999,
+        desiredTx: 999999,
+        desiredTz: 999999,
+        inFlightJobId: 0,
+        visibleCount: 0,
+      });
     }
     return {
       grid,
@@ -1128,9 +1076,77 @@ export class ForestUndergrowth {
     });
   }
 
+  private ensureChunkWorker(): Worker | null {
+    if (!PERF_FLAGS.opt_height_spatial_worker || typeof Worker === 'undefined') {
+      return null;
+    }
+    if (!this.chunkWorker) {
+      try {
+        this.chunkWorker = new Worker(new URL('../workers/undergrowthWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        this.chunkWorker.onmessage = (ev: MessageEvent<WorkerChunkResponse>) => {
+          this.completedChunkQueue.push(ev.data);
+        };
+      } catch {
+        this.chunkWorker = null;
+      }
+    }
+    return this.chunkWorker;
+  }
+
+  private repackMowPatches(): void {
+    const arr = new Float32Array(this.mowPatches.length * 3);
+    for (let i = 0; i < this.mowPatches.length; i++) {
+      arr[i * 3] = this.mowPatches[i].x;
+      arr[i * 3 + 1] = this.mowPatches[i].z;
+      arr[i * 3 + 2] = this.mowPatches[i].rSq;
+    }
+    this.mowPatchesPacked = arr;
+  }
+
   public update(heroX: number, heroZ: number, dayFloat = 0): void {
     this.pruneExpiredMowPatches(heroX, heroZ, dayFloat);
+    this.drainCompletedChunks();
     this.syncRollingFoliage(heroX, heroZ, false);
+  }
+
+  private drainCompletedChunks(): void {
+    let uploads = 0;
+    while (this.completedChunkQueue.length > 0 && uploads < 2) {
+      const msg = this.completedChunkQueue.shift()!;
+      if (msg.kind === 'grass') {
+        const tier = this.grassTiers[msg.tierIdx];
+        const slot = tier?.chunks[msg.slotIdx];
+        if (!slot || slot.inFlightJobId !== msg.jobId || slot.desiredTx !== msg.tx || slot.desiredTz !== msg.tz) {
+          continue;
+        }
+        slot.inFlightJobId = 0;
+        this.commitGrassChunkData(tier, slot, msg.tx, msg.tz, msg.vis, msg.minY, msg.maxY, msg.matrices, msg.colors);
+        uploads++;
+      } else {
+        const pool = this.flowerPools[msg.poolIdx];
+        const tier = msg.isFar ? pool?.farTier : pool?.nearTier;
+        const slot = tier?.chunks[msg.slotIdx];
+        if (!slot || slot.inFlightJobId !== msg.jobId || slot.desiredTx !== msg.tx || slot.desiredTz !== msg.tz) {
+          continue;
+        }
+        slot.inFlightJobId = 0;
+        this.commitFlowerChunkData(
+          tier,
+          slot,
+          msg.tx,
+          msg.tz,
+          msg.vis,
+          msg.minY,
+          msg.maxY,
+          msg.matrices,
+          msg.petalColors,
+          msg.stemColors
+        );
+        uploads++;
+      }
+    }
   }
 
   public pruneExpiredMowPatches(heroX: number, heroZ: number, dayFloat: number): void {
@@ -1145,6 +1161,7 @@ export class ForestUndergrowth {
       }
     }
     if (removedAny) {
+      this.repackMowPatches();
       this.syncRollingFoliage(heroX, heroZ, true);
     }
   }
@@ -1165,8 +1182,9 @@ export class ForestUndergrowth {
       this.invalidateGrassOverlapping(old.x, old.z, old.radius);
     }
     this.mowPatches.push({ x, z, rSq: radius * radius, radius, expiresDay: dayFloat + 3.0 });
+    this.repackMowPatches();
     this.invalidateGrassOverlapping(x, z, radius);
-    this.syncRollingFoliage(x, z, false);
+    this.syncRollingFoliage(x, z, true);
     return s.surface === 'grass' ? 2 : 1;
   }
 
@@ -1180,89 +1198,32 @@ export class ForestUndergrowth {
         if (Math.abs(cx - x) <= half && Math.abs(cz - z) <= half) {
           slot.tx = 999999;
           slot.tz = 999999;
+          slot.desiredTx = 999999;
+          slot.desiredTz = 999999;
+          slot.inFlightJobId = 0;
         }
       }
     }
   }
 
-  private populateGrassChunk(tier: GrassTierState, chunk: GrassChunkSlot, tx: number, tz: number): void {
+  private commitGrassChunkData(
+    tier: GrassTierState,
+    chunk: GrassChunkSlot,
+    tx: number,
+    tz: number,
+    vis: number,
+    minY: number,
+    maxY: number,
+    matrices: Float32Array,
+    colors: Float32Array
+  ): void {
     const cx = (tx + 0.5) * tier.tileSize;
     const cz = (tz + 0.5) * tier.tileSize;
-    const tileRng = createTileRng(tx, tz, tier.saltOffset);
-    let vis = 0;
-    let minY = Infinity;
-    let maxY = -Infinity;
-
-    for (let i = 0; i < tier.perChunk; i++) {
-      const lx = (tileRng.next() - 0.5) * tier.tileSize;
-      const lz = (tileRng.next() - 0.5) * tier.tileSize;
-      const wx = cx + lx;
-      const wz = cz + lz;
-
-      if (Math.abs(wx) > WORLD_HALF - 18 || Math.abs(wz) > WORLD_HALF - 18) continue;
-      const s = sampleTerrain(wx, wz);
-      if (
-        s.height < WATER_LEVEL + 0.08 ||
-        s.streamMask > 0.56 ||
-        s.pathMask > 0.84 ||
-        s.rockiness > 0.90 ||
-        isInsideVillageFloor(wx, wz, -0.35)
-      ) {
-        continue;
-      }
-
-      const yaw = tileRng.next() * Math.PI * 2;
-      const tiltX = (tileRng.next() - 0.5) * 0.22;
-      const tiltZ = (tileRng.next() - 0.5) * 0.22;
-      const sXZ = (0.92 + tileRng.next() * 0.32) * tier.farBoostXZ;
-      const sY = (0.94 + tileRng.next() * 0.44) * tier.farBoostY;
-      const hueShift = (tileRng.next() - 0.5) * 0.096;
-
-      let mowed = false;
-      for (let m = 0; m < this.mowPatches.length; m++) {
-        const mp = this.mowPatches[m];
-        const mdx = wx - mp.x;
-        const mdz = wz - mp.z;
-        if (mdx * mdx + mdz * mdz < mp.rSq) {
-          mowed = true;
-          break;
-        }
-      }
-      if (mowed) continue;
-
-      const pathScale = s.pathMask > 0.45 ? Math.max(0.46, 1 - (s.pathMask - 0.45) * 1.25) : 1.0;
-      const slopeScale = s.rockiness > 0.68 ? Math.max(0.50, 1 - (s.rockiness - 0.68) * 1.45) : 1.0;
-      const edgeScale = pathScale * slopeScale;
-      const py = s.height - 0.045;
-
-      _dummy.position.set(lx, py, lz);
-      _dummy.rotation.set(tiltX, yaw, tiltZ);
-      _dummy.scale.set(sXZ * edgeScale, sY * edgeScale, sXZ * edgeScale);
-      _dummy.updateMatrix();
-      chunk.mesh.setMatrixAt(vis, _dummy.matrix);
-
-      const b = s.biome;
-      _color.setRGB(
-        COL_MEADOW.r * b.meadow + COL_EMERALD.r * b.emerald + COL_AUTUMN.r * b.autumn + COL_MYSTICAL.r * b.mystical + COL_LAVENDER.r * b.lavender + COL_HIGHLAND.r * b.highland + COL_SAKURA.r * b.sakura,
-        COL_MEADOW.g * b.meadow + COL_EMERALD.g * b.emerald + COL_AUTUMN.g * b.autumn + COL_MYSTICAL.g * b.mystical + COL_LAVENDER.g * b.lavender + COL_HIGHLAND.g * b.highland + COL_SAKURA.g * b.sakura,
-        COL_MEADOW.b * b.meadow + COL_EMERALD.b * b.emerald + COL_AUTUMN.b * b.autumn + COL_MYSTICAL.b * b.mystical + COL_LAVENDER.b * b.lavender + COL_HIGHLAND.b * b.highland + COL_SAKURA.b * b.sakura
-      );
-      _color.offsetHSL(hueShift, 0.04, hueShift * 1.4);
-      chunk.mesh.setColorAt(vis, _color);
-
-      if (py < minY) minY = py;
-      if (py + 0.85 * sY * edgeScale > maxY) maxY = py + 0.85 * sY * edgeScale;
-      vis++;
-    }
-
-    chunk.tx = tx;
-    chunk.tz = tz;
-    chunk.visibleCount = vis;
-    chunk.mesh.position.set(cx, 0, cz);
-    chunk.mesh.updateMatrix();
-    chunk.mesh.count = Math.floor(vis * this.grassDensityRatio);
-    chunk.mesh.visible = chunk.mesh.count > 0;
     if (vis > 0) {
+      (chunk.mesh.instanceMatrix.array as Float32Array).set(matrices.subarray(0, vis * 16));
+      if (chunk.mesh.instanceColor) {
+        (chunk.mesh.instanceColor.array as Float32Array).set(colors.subarray(0, vis * 3));
+      }
       const midY = (minY + maxY) * 0.5;
       const halfY = (maxY - minY) * 0.5;
       chunk.mesh.boundingSphere!.center.set(0, midY, 0);
@@ -1270,14 +1231,44 @@ export class ForestUndergrowth {
       chunk.mesh.instanceMatrix.needsUpdate = true;
       if (chunk.mesh.instanceColor) chunk.mesh.instanceColor.needsUpdate = true;
     }
+    chunk.tx = tx;
+    chunk.tz = tz;
+    chunk.desiredTx = tx;
+    chunk.desiredTz = tz;
+    chunk.inFlightJobId = 0;
+    chunk.visibleCount = vis;
+    chunk.mesh.position.set(cx, 0, cz);
+    chunk.mesh.updateMatrix();
+    chunk.mesh.count = Math.floor(vis * this.grassDensityRatio);
+    chunk.mesh.visible = chunk.mesh.count > 0;
   }
 
-  private syncGrassTier(tier: GrassTierState, heroX: number, heroZ: number, fullInit: boolean): void {
+  private populateGrassChunk(tier: GrassTierState, chunk: GrassChunkSlot, tx: number, tz: number): void {
+    const res = buildGrassChunkArrays(
+      {
+        tx,
+        tz,
+        tileSize: tier.tileSize,
+        perChunk: tier.perChunk,
+        saltOffset: tier.saltOffset,
+        farBoostXZ: tier.farBoostXZ,
+        farBoostY: tier.farBoostY,
+        siteFloors: ALL_STRUCTURE_FLOORS,
+        mowPatches: this.mowPatchesPacked,
+      },
+      this._syncMatsScratch,
+      this._syncColAScratch
+    );
+    this.commitGrassChunkData(tier, chunk, tx, tz, res.vis, res.minY, res.maxY, this._syncMatsScratch, this._syncColAScratch);
+  }
+
+  private syncGrassTier(tier: GrassTierState, tierIdx: number, heroX: number, heroZ: number, fullInit: boolean): void {
     const minTx = Math.round(heroX / tier.tileSize) - (tier.grid >> 1);
     const minTz = Math.round(heroZ / tier.tileSize) - (tier.grid >> 1);
     if (!fullInit && minTx === tier.lastMinTx && minTz === tier.lastMinTz) return;
 
-    const maxBudget = fullInit ? tier.grid * tier.grid : 2;
+    const worker = fullInit ? null : this.ensureChunkWorker();
+    const maxBudget = fullInit ? tier.grid * tier.grid : worker ? 6 : 2;
     let built = 0;
     let pending = false;
 
@@ -1287,9 +1278,48 @@ export class ForestUndergrowth {
       for (let dx = 0; dx < tier.grid; dx++) {
         const tx = minTx + dx;
         const sx = ((tx % tier.grid) + tier.grid) % tier.grid;
-        const slot = tier.chunks[sz * tier.grid + sx];
+        const slotIdx = sz * tier.grid + sx;
+        const slot = tier.chunks[slotIdx];
         if (slot.tx === tx && slot.tz === tz) continue;
-        if (built < maxBudget) {
+
+        if (worker) {
+          if (slot.desiredTx === tx && slot.desiredTz === tz && slot.inFlightJobId !== 0) {
+            pending = true;
+            continue;
+          }
+          if (built < maxBudget) {
+            // Hide outdated toroidal wrapped tile immediately while new chunk builds off-thread
+            slot.mesh.visible = false;
+            slot.mesh.count = 0;
+            slot.visibleCount = 0;
+            slot.tx = 999999;
+            slot.tz = 999999;
+            slot.desiredTx = tx;
+            slot.desiredTz = tz;
+            const jobId = this.nextWorkerJobId++;
+            slot.inFlightJobId = jobId;
+            const req: WorkerChunkRequest = {
+              kind: 'grass',
+              jobId,
+              tierIdx,
+              slotIdx,
+              tx,
+              tz,
+              tileSize: tier.tileSize,
+              perChunk: tier.perChunk,
+              saltOffset: tier.saltOffset,
+              farBoostXZ: tier.farBoostXZ,
+              farBoostY: tier.farBoostY,
+              siteFloors: ALL_STRUCTURE_FLOORS,
+              mowPatches: this.mowPatchesPacked,
+            };
+            worker.postMessage(req);
+            built++;
+            pending = true;
+          } else {
+            pending = true;
+          }
+        } else if (built < maxBudget) {
           this.populateGrassChunk(tier, slot, tx, tz);
           built++;
         } else {
@@ -1304,6 +1334,56 @@ export class ForestUndergrowth {
     }
   }
 
+  private commitFlowerChunkData(
+    tier: FlowerTierState,
+    chunk: FlowerChunkSlot,
+    tx: number,
+    tz: number,
+    vis: number,
+    minY: number,
+    maxY: number,
+    matrices: Float32Array,
+    petalColors: Float32Array,
+    stemColors: Float32Array
+  ): void {
+    const cx = (tx + 0.5) * tier.tileSize;
+    const cz = (tz + 0.5) * tier.tileSize;
+    chunk.tx = tx;
+    chunk.tz = tz;
+    chunk.desiredTx = tx;
+    chunk.desiredTz = tz;
+    chunk.inFlightJobId = 0;
+    chunk.visibleCount = vis;
+    const activeCount = Math.floor(vis * this.flowerDensityRatio);
+    const midY = (minY + maxY) * 0.5;
+    const halfY = (maxY - minY) * 0.5;
+    const rad = vis > 0 ? Math.hypot(tier.tileSize * 0.5, halfY, tier.tileSize * 0.5) + 1.4 : tier.tileSize;
+    const mSub = vis > 0 ? matrices.subarray(0, vis * 16) : null;
+
+    for (const m of [chunk.stemInst, chunk.petalInst, chunk.centerInst]) {
+      m.position.set(cx, 0, cz);
+      m.updateMatrix();
+      m.count = activeCount;
+      m.visible = activeCount > 0;
+      if (mSub) {
+        (m.instanceMatrix.array as Float32Array).set(mSub);
+        m.boundingSphere!.center.set(0, midY, 0);
+        m.boundingSphere!.radius = rad;
+        m.instanceMatrix.needsUpdate = true;
+      }
+    }
+    if (vis > 0) {
+      if (chunk.petalInst.instanceColor) {
+        (chunk.petalInst.instanceColor.array as Float32Array).set(petalColors.subarray(0, vis * 3));
+        chunk.petalInst.instanceColor.needsUpdate = true;
+      }
+      if (chunk.stemInst.instanceColor) {
+        (chunk.stemInst.instanceColor.array as Float32Array).set(stemColors.subarray(0, vis * 3));
+        chunk.stemInst.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
   private populateFlowerChunk(
     pool: FlowerSpeciesPool,
     tier: FlowerTierState,
@@ -1311,90 +1391,51 @@ export class ForestUndergrowth {
     tx: number,
     tz: number
   ): void {
-    const cx = (tx + 0.5) * tier.tileSize;
-    const cz = (tz + 0.5) * tier.tileSize;
-    const tileRng = createTileRng(tx, tz, tier.saltOffset);
-    let vis = 0;
-    let minY = Infinity;
-    let maxY = -Infinity;
-
-    for (let i = 0; i < tier.perChunk; i++) {
-      const lx = (tileRng.next() - 0.5) * tier.tileSize;
-      const lz = (tileRng.next() - 0.5) * tier.tileSize;
-      const wx = cx + lx;
-      const wz = cz + lz;
-      if (Math.abs(wx) > WORLD_HALF - 20 || Math.abs(wz) > WORLD_HALF - 20) continue;
-
-      const s = sampleTerrain(wx, wz);
-      if (s.height < WATER_LEVEL + 0.18 || s.streamMask > 0.42 || s.pathMask > 0.62 || s.rockiness > 0.72) {
-        continue;
-      }
-
-      const affinity = getSpeciesAffinity(pool.species, s.biome);
-      const seed = Math.floor(tileRng.next() * 10000);
-      const hash = ((seed * 73 + Math.abs(tx * 31 + tz * 17 + i * 7)) % 100) / 100;
-      if (hash > Math.min(1.0, affinity)) continue;
-
-      const yaw = tileRng.next() * Math.PI * 2;
-      const tiltX = (tileRng.next() - 0.5) * 0.16;
-      const tiltZ = (tileRng.next() - 0.5) * 0.16;
-      const sc = (pool.minScale + tileRng.next() * (pool.maxScale - pool.minScale)) * tier.scaleBoost;
-      const fEdge = s.pathMask > 0.25 ? 0.72 : 1.0;
-      const py = s.height - 0.025;
-
-      _dummy.position.set(lx, py, lz);
-      _dummy.rotation.set(tiltX, yaw, tiltZ);
-      _dummy.scale.setScalar(sc * fEdge);
-      _dummy.updateMatrix();
-      chunk.stemInst.setMatrixAt(vis, _dummy.matrix);
-      chunk.petalInst.setMatrixAt(vis, _dummy.matrix);
-      chunk.centerInst.setMatrixAt(vis, _dummy.matrix);
-
-      const pal = SPECIES_PALETTES[pool.species][s.biome.dominant];
-      const hex = pal[seed % pal.length];
-      _color.setHex(hex).offsetHSL(((seed % 11) - 5) * 0.004, 0, 0.01);
-      chunk.petalInst.setColorAt(vis, _color);
-
-      if (pool.species === 'lavender') {
-        _color.setRGB(0.84, 0.96, 0.88);
-      } else {
-        const gShift = ((seed % 9) - 4) * 0.025;
-        _color.setRGB(0.95 + gShift, 1.0 + gShift * 0.5, 0.92);
-      }
-      chunk.stemInst.setColorAt(vis, _color);
-
-      if (py < minY) minY = py;
-      if (py + 1.1 * sc > maxY) maxY = py + 1.1 * sc;
-      vis++;
-    }
-
-    chunk.tx = tx;
-    chunk.tz = tz;
-    chunk.visibleCount = vis;
-    const activeCount = Math.floor(vis * this.flowerDensityRatio);
-    for (const m of [chunk.stemInst, chunk.petalInst, chunk.centerInst]) {
-      m.position.set(cx, 0, cz);
-      m.updateMatrix();
-      m.count = activeCount;
-      m.visible = activeCount > 0;
-      if (vis > 0) {
-        m.boundingSphere!.center.set(0, (minY + maxY) * 0.5, 0);
-        m.boundingSphere!.radius = Math.hypot(tier.tileSize * 0.5, (maxY - minY) * 0.5, tier.tileSize * 0.5) + 1.4;
-        m.instanceMatrix.needsUpdate = true;
-      }
-    }
-    if (vis > 0) {
-      if (chunk.petalInst.instanceColor) chunk.petalInst.instanceColor.needsUpdate = true;
-      if (chunk.stemInst.instanceColor) chunk.stemInst.instanceColor.needsUpdate = true;
-    }
+    const res = buildFlowerChunkArrays(
+      {
+        species: pool.species,
+        minScale: pool.minScale,
+        maxScale: pool.maxScale,
+        tx,
+        tz,
+        tileSize: tier.tileSize,
+        perChunk: tier.perChunk,
+        scaleBoost: tier.scaleBoost,
+        saltOffset: tier.saltOffset,
+      },
+      this._syncMatsScratch,
+      this._syncColAScratch,
+      this._syncColBScratch
+    );
+    this.commitFlowerChunkData(
+      tier,
+      chunk,
+      tx,
+      tz,
+      res.vis,
+      res.minY,
+      res.maxY,
+      this._syncMatsScratch,
+      this._syncColAScratch,
+      this._syncColBScratch
+    );
   }
 
-  private syncFlowerTier(pool: FlowerSpeciesPool, tier: FlowerTierState, heroX: number, heroZ: number, fullInit: boolean): void {
+  private syncFlowerTier(
+    pool: FlowerSpeciesPool,
+    poolIdx: number,
+    isFar: boolean,
+    tier: FlowerTierState,
+    heroX: number,
+    heroZ: number,
+    fullInit: boolean
+  ): void {
     const minTx = Math.round(heroX / tier.tileSize) - (tier.grid >> 1);
     const minTz = Math.round(heroZ / tier.tileSize) - (tier.grid >> 1);
     if (!fullInit && minTx === tier.lastMinTx && minTz === tier.lastMinTz) return;
 
-    const maxBudget = fullInit ? tier.grid * tier.grid : 1;
+    const worker = fullInit ? null : this.ensureChunkWorker();
+    const maxBudget = fullInit ? tier.grid * tier.grid : worker ? 4 : 1;
     let built = 0;
     let pending = false;
 
@@ -1404,9 +1445,49 @@ export class ForestUndergrowth {
       for (let dx = 0; dx < tier.grid; dx++) {
         const tx = minTx + dx;
         const sx = ((tx % tier.grid) + tier.grid) % tier.grid;
-        const slot = tier.chunks[sz * tier.grid + sx];
+        const slotIdx = sz * tier.grid + sx;
+        const slot = tier.chunks[slotIdx];
         if (slot.tx === tx && slot.tz === tz) continue;
-        if (built < maxBudget) {
+
+        if (worker) {
+          if (slot.desiredTx === tx && slot.desiredTz === tz && slot.inFlightJobId !== 0) {
+            pending = true;
+            continue;
+          }
+          if (built < maxBudget) {
+            slot.stemInst.visible = false;
+            slot.petalInst.visible = false;
+            slot.centerInst.visible = false;
+            slot.visibleCount = 0;
+            slot.tx = 999999;
+            slot.tz = 999999;
+            slot.desiredTx = tx;
+            slot.desiredTz = tz;
+            const jobId = this.nextWorkerJobId++;
+            slot.inFlightJobId = jobId;
+            const req: WorkerChunkRequest = {
+              kind: 'flower',
+              jobId,
+              poolIdx,
+              isFar,
+              slotIdx,
+              species: pool.species,
+              minScale: pool.minScale,
+              maxScale: pool.maxScale,
+              tx,
+              tz,
+              tileSize: tier.tileSize,
+              perChunk: tier.perChunk,
+              scaleBoost: tier.scaleBoost,
+              saltOffset: tier.saltOffset,
+            };
+            worker.postMessage(req);
+            built++;
+            pending = true;
+          } else {
+            pending = true;
+          }
+        } else if (built < maxBudget) {
           this.populateFlowerChunk(pool, tier, slot, tx, tz);
           built++;
         } else {
@@ -1422,12 +1503,13 @@ export class ForestUndergrowth {
   }
 
   private syncRollingFoliage(heroX: number, heroZ: number, fullInit: boolean): void {
-    for (const tier of this.grassTiers) {
-      this.syncGrassTier(tier, heroX, heroZ, fullInit);
+    for (let i = 0; i < this.grassTiers.length; i++) {
+      this.syncGrassTier(this.grassTiers[i], i, heroX, heroZ, fullInit);
     }
-    for (const pool of this.flowerPools) {
-      this.syncFlowerTier(pool, pool.nearTier, heroX, heroZ, fullInit);
-      this.syncFlowerTier(pool, pool.farTier, heroX, heroZ, fullInit);
+    for (let p = 0; p < this.flowerPools.length; p++) {
+      const pool = this.flowerPools[p];
+      this.syncFlowerTier(pool, p, false, pool.nearTier, heroX, heroZ, fullInit);
+      this.syncFlowerTier(pool, p, true, pool.farTier, heroX, heroZ, fullInit);
     }
   }
 
@@ -2862,6 +2944,11 @@ export class ForestUndergrowth {
   }
 
   public dispose(): void {
+    if (this.chunkWorker) {
+      this.chunkWorker.terminate();
+      this.chunkWorker = null;
+    }
+    this.completedChunkQueue.length = 0;
     this.bag.dispose();
   }
 }

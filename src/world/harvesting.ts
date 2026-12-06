@@ -1,6 +1,9 @@
 import * as CANNON from 'cannon-es';
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { ResourceKey, TreeCollider } from '../core/types';
+
+const _fallAxis = new THREE.Vector3();
 import { ForestPhysicsWorld } from '../physics/world';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
@@ -467,8 +470,8 @@ export class HarvestingSystem {
       const t = Math.min(1, f.age / f.duration);
       const angle = (t * t) * (Math.PI * 0.47);
       // Tilt around horizontal axis perpendicular to fall direction
-      const axis = new THREE.Vector3(f.dirZ, 0, -f.dirX).normalize();
-      f.mesh.setRotationFromAxisAngle(axis, angle);
+      _fallAxis.set(f.dirZ, 0, -f.dirX).normalize();
+      f.mesh.setRotationFromAxisAngle(_fallAxis, angle);
 
       if (t >= 1 && !f.finished) {
         f.finished = true;
@@ -493,7 +496,10 @@ export class HarvestingSystem {
     for (let i = this.activeDrops.length - 1; i >= 0; i--) {
       const d = this.activeDrops[i];
       d.age += dt;
-      this.physics.resolveTerrainContact(d.body, d.radius, dt);
+      const isSleeping = PERF_FLAGS.opt_height_spatial_worker && d.body.sleepState === CANNON.Body.SLEEPING;
+      if (!isSleeping) {
+        this.physics.resolveTerrainContact(d.body, d.radius, dt);
+      }
 
       const dx = heroPos.x - d.body.position.x;
       const dz = heroPos.z - d.body.position.z;
@@ -513,11 +519,13 @@ export class HarvestingSystem {
         }
       }
 
-      d.mesh.position.set(d.body.position.x, d.body.position.y, d.body.position.z);
-      if (d.kind === 'crystal' || d.kind === 'heart') {
-        d.mesh.rotation.y += dt * 2.8;
-      } else {
-        d.mesh.quaternion.set(d.body.quaternion.x, d.body.quaternion.y, d.body.quaternion.z, d.body.quaternion.w);
+      if (!isSleeping || d.kind === 'crystal' || d.kind === 'heart') {
+        d.mesh.position.set(d.body.position.x, d.body.position.y, d.body.position.z);
+        if (d.kind === 'crystal' || d.kind === 'heart') {
+          d.mesh.rotation.y += dt * 2.8;
+        } else {
+          d.mesh.quaternion.set(d.body.quaternion.x, d.body.quaternion.y, d.body.quaternion.z, d.body.quaternion.w);
+        }
       }
     }
 
