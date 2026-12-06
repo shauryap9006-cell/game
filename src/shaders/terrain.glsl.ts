@@ -25,6 +25,7 @@ void main() {
 export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 uniform sampler2D uImpastoMap;
 uniform sampler2D uBarkMap;
+uniform sampler2D uBrushDerivMap;
 uniform float uTime;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
@@ -50,14 +51,67 @@ ${PAINTERLY_COMMON_GLSL}
 vec3 sampleContourBrush(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
   vec3 blend = abs(n);
   blend = pow(blend, vec3(3.0));
-  blend /= (blend.x + blend.y + blend.z + 0.0001);
+  #ifdef USE_BAKED_DERIV
+    vec3 activeMask = step(vec3(0.02), blend);
+    vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
+    vec3 acc = vec3(0.0);
+    if (normBlend.x > 0.0) acc += texture2D(tex, p.zy * scale + shimmer).rgb * normBlend.x;
+    if (normBlend.y > 0.0) {
+      vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
+      acc += texture2D(tex, contourUv).rgb * normBlend.y;
+    }
+    if (normBlend.z > 0.0) acc += texture2D(tex, p.xy * scale + shimmer).rgb * normBlend.z;
+    return acc;
+  #else
+    blend /= (blend.x + blend.y + blend.z + 0.0001);
 
-  vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
-  vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
-  vec3 cy = texture2D(tex, contourUv).rgb;
-  vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
-  return cx * blend.x + cy * blend.y + cz * blend.z;
+    vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
+    vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
+    vec3 cy = texture2D(tex, contourUv).rgb;
+    vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
+    return cx * blend.x + cy * blend.y + cz * blend.z;
+  #endif
 }
+
+#ifdef USE_BAKED_DERIV
+vec2 sampleContourBakedGrad(
+  sampler2D derivTex,
+  vec3 p,
+  vec3 n,
+  float scale,
+  vec2 shimmer,
+  vec3 T,
+  vec3 B,
+  float eps
+) {
+  vec3 blend = pow(abs(n), vec3(3.0));
+  vec3 activeMask = step(vec3(0.02), blend);
+  vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
+  float scaleFactor = (eps * scale) / 0.032;
+  vec2 outDiff = vec2(0.0);
+  if (normBlend.x > 0.0) {
+    vec2 g = texture2D(derivTex, p.zy * scale + shimmer).rg * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.x * (g.x * T.z + g.y * T.y);
+    outDiff.y += normBlend.x * (g.x * B.z + g.y * B.y);
+  }
+  if (normBlend.y > 0.0) {
+    vec2 contourUv = vec2(p.x * 0.86 + p.z * 0.51, p.z * 0.86 - p.x * 0.51) * scale + shimmer;
+    vec2 g = texture2D(derivTex, contourUv).rg * (255.0 / 127.0) - (128.0 / 127.0);
+    float dTu = T.x * 0.86 + T.z * 0.51;
+    float dTv = T.z * 0.86 - T.x * 0.51;
+    float dBu = B.x * 0.86 + B.z * 0.51;
+    float dBv = B.z * 0.86 - B.x * 0.51;
+    outDiff.x += normBlend.y * (g.x * dTu + g.y * dTv);
+    outDiff.y += normBlend.y * (g.x * dBu + g.y * dBv);
+  }
+  if (normBlend.z > 0.0) {
+    vec2 g = texture2D(derivTex, p.xy * scale + shimmer).rg * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.z * (g.x * T.x + g.y * T.y);
+    outDiff.y += normBlend.z * (g.x * B.x + g.y * B.y);
+  }
+  return outDiff * scaleFactor;
+}
+#endif
 
 void main() {
   vec3 N = normalize(vWorldNormal);
@@ -135,12 +189,17 @@ void main() {
   vec3 terrT, terrB;
   computeOrthoBasis(N, terrT, terrB);
   float terrEps = 0.16;
-  float thL = sampleContourBrush(uImpastoMap, vWorldPos - terrT * terrEps, N, 0.22, -shimmerUv * 1.3).r;
-  float thR = sampleContourBrush(uImpastoMap, vWorldPos + terrT * terrEps, N, 0.22, -shimmerUv * 1.3).r;
-  float thD = sampleContourBrush(uImpastoMap, vWorldPos - terrB * terrEps, N, 0.22, -shimmerUv * 1.3).r;
-  float thU = sampleContourBrush(uImpastoMap, vWorldPos + terrB * terrEps, N, 0.22, -shimmerUv * 1.3).r;
   float rockRelief = 1.0 + rockMask * 0.55;
-  vec3 impastoN = applyTangentSlopeNormal(N, terrT, terrB, (thR - thL) * 2.8 * rockRelief, (thU - thD) * 2.8 * rockRelief, 0.24);
+  #ifdef USE_BAKED_DERIV
+    vec2 dh = sampleContourBakedGrad(uBrushDerivMap, vWorldPos, N, 0.22, -shimmerUv * 1.3, terrT, terrB, terrEps);
+    vec3 impastoN = applyTangentSlopeNormal(N, terrT, terrB, dh.x * 2.8 * rockRelief, dh.y * 2.8 * rockRelief, 0.24);
+  #else
+    float thL = sampleContourBrush(uImpastoMap, vWorldPos - terrT * terrEps, N, 0.22, -shimmerUv * 1.3).r;
+    float thR = sampleContourBrush(uImpastoMap, vWorldPos + terrT * terrEps, N, 0.22, -shimmerUv * 1.3).r;
+    float thD = sampleContourBrush(uImpastoMap, vWorldPos - terrB * terrEps, N, 0.22, -shimmerUv * 1.3).r;
+    float thU = sampleContourBrush(uImpastoMap, vWorldPos + terrB * terrEps, N, 0.22, -shimmerUv * 1.3).r;
+    vec3 impastoN = applyTangentSlopeNormal(N, terrT, terrB, (thR - thL) * 2.8 * rockRelief, (thU - thD) * 2.8 * rockRelief, 0.24);
+  #endif
 
   float cloudSun = sampleCloudShadow(vWorldPos.xz, uTime, uWindDir);
   float dapple = vnoise2(vWorldPos.xz * 0.11 + vec2(uTime * 0.06, uTime * 0.04));

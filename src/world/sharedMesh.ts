@@ -333,9 +333,13 @@ export function createFoliageMaterial(
   leafAtlas: THREE.Texture,
   bag?: DisposableBag
 ): THREE.ShaderMaterial {
+  const leafDeriv = (leafAtlas?.userData?.derivMap as THREE.Texture | undefined) ?? null;
+  const useBaked = PERF_FLAGS.opt_baked_brush_derivatives && leafDeriv !== null;
   const mat = new THREE.ShaderMaterial({
+    defines: useBaked ? { USE_BAKED_DERIV: '' } : undefined,
     uniforms: {
       uLeafAtlas: { value: leafAtlas },
+      uLeafDerivMap: { value: leafDeriv ?? leafAtlas },
       uTime: shared.uTime,
       uWindDir: shared.uWindDir,
       uWindStrength: shared.uWindStrength,

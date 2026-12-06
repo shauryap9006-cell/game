@@ -9,6 +9,8 @@ export interface BrushTextureSet {
   grassStrokeMap: THREE.CanvasTexture;
   paperGrainMap: THREE.CanvasTexture;
   softParticleMap: THREE.CanvasTexture;
+  brushDerivMap: THREE.DataTexture;
+  leafDerivMap: THREE.DataTexture;
   dispose: () => void;
 }
 
@@ -426,6 +428,102 @@ function createSoftParticleTexture(maxAnisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
+function bakeCanvasRedDerivPairs(
+  canvasA: HTMLCanvasElement,
+  stepUvA: number,
+  wrapA: boolean,
+  canvasB: HTMLCanvasElement | null,
+  stepUvB: number,
+  wrapB: boolean,
+  outSize = 512
+): THREE.DataTexture {
+  const ctxA = canvasA.getContext('2d')!;
+  const wA = canvasA.width;
+  const hA = canvasA.height;
+  const srcA = ctxA.getImageData(0, 0, wA, hA).data;
+  const stepPxA = stepUvA * wA;
+
+  let srcB: Uint8ClampedArray | null = null;
+  let wB = 0;
+  let hB = 0;
+  let stepPxB = 0;
+  if (canvasB) {
+    const ctxB = canvasB.getContext('2d')!;
+    wB = canvasB.width;
+    hB = canvasB.height;
+    srcB = ctxB.getImageData(0, 0, wB, hB).data;
+    stepPxB = stepUvB * wB;
+  }
+
+  const out = new Uint8Array(outSize * outSize * 4);
+  const sampleRed = (buf: Uint8ClampedArray, w: number, h: number, fx: number, fy: number, wrap: boolean): number => {
+    let x0 = Math.floor(fx);
+    let y0 = Math.floor(fy);
+    const tx = fx - x0;
+    const ty = fy - y0;
+    let x1 = x0 + 1;
+    let y1 = y0 + 1;
+    if (wrap) {
+      x0 = ((x0 % w) + w) % w;
+      x1 = ((x1 % w) + w) % w;
+      y0 = ((y0 % h) + h) % h;
+      y1 = ((y1 % h) + h) % h;
+    } else {
+      x0 = Math.max(0, Math.min(w - 1, x0));
+      x1 = Math.max(0, Math.min(w - 1, x1));
+      y0 = Math.max(0, Math.min(h - 1, y0));
+      y1 = Math.max(0, Math.min(h - 1, y1));
+    }
+    const r00 = buf[(y0 * w + x0) * 4];
+    const r10 = buf[(y0 * w + x1) * 4];
+    const r01 = buf[(y1 * w + x0) * 4];
+    const r11 = buf[(y1 * w + x1) * 4];
+    const top = r00 + (r10 - r00) * tx;
+    const bot = r01 + (r11 - r01) * tx;
+    return (top + (bot - top) * ty) * (1 / 255);
+  };
+
+  for (let outY = 0; outY < outSize; outY++) {
+    // flipY=false on DataTexture -> outY=0 corresponds to v=0 (bottom of canvas, srcY near h-1)
+    const v = (outY + 0.5) / outSize;
+    const srcYa = (1.0 - v) * hA - 0.5;
+    const srcYb = (1.0 - v) * hB - 0.5;
+    for (let outX = 0; outX < outSize; outX++) {
+      const u = (outX + 0.5) / outSize;
+      const srcXa = u * wA - 0.5;
+      const duA = sampleRed(srcA, wA, hA, srcXa + stepPxA, srcYa, wrapA) - sampleRed(srcA, wA, hA, srcXa - stepPxA, srcYa, wrapA);
+      // +v moves up in canvas (-y)
+      const dvA = sampleRed(srcA, wA, hA, srcXa, srcYa - stepPxA, wrapA) - sampleRed(srcA, wA, hA, srcXa, srcYa + stepPxA, wrapA);
+
+      const idx = (outY * outSize + outX) * 4;
+      out[idx] = Math.max(0, Math.min(255, Math.round(duA * 127 + 128)));
+      out[idx + 1] = Math.max(0, Math.min(255, Math.round(dvA * 127 + 128)));
+
+      if (srcB) {
+        const srcXb = u * wB - 0.5;
+        const duB = sampleRed(srcB, wB, hB, srcXb + stepPxB, srcYb, wrapB) - sampleRed(srcB, wB, hB, srcXb - stepPxB, srcYb, wrapB);
+        const dvB = sampleRed(srcB, wB, hB, srcXb, srcYb - stepPxB, wrapB) - sampleRed(srcB, wB, hB, srcXb, srcYb + stepPxB, wrapB);
+        out[idx + 2] = Math.max(0, Math.min(255, Math.round(duB * 127 + 128)));
+        out[idx + 3] = Math.max(0, Math.min(255, Math.round(dvB * 127 + 128)));
+      } else {
+        out[idx + 2] = 128;
+        out[idx + 3] = 255;
+      }
+    }
+  }
+
+  const tex = new THREE.DataTexture(out, outSize, outSize, THREE.RGBAFormat);
+  tex.wrapS = wrapA ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.wrapT = wrapA ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.flipY = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function createBrushTextureSet(renderer: THREE.WebGLRenderer): BrushTextureSet {
   const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   const impastoMap = createImpastoStrokeTexture(maxAniso);
@@ -436,6 +534,31 @@ export function createBrushTextureSet(renderer: THREE.WebGLRenderer): BrushTextu
   const paperGrainMap = createPaperGrainTexture(maxAniso);
   const softParticleMap = createSoftParticleTexture(maxAniso);
 
+  const brushDerivMap = bakeCanvasRedDerivPairs(
+    impastoMap.image as HTMLCanvasElement,
+    0.032,
+    true,
+    barkSmearMap.image as HTMLCanvasElement,
+    0.032,
+    true,
+    512
+  );
+  const leafDerivMap = bakeCanvasRedDerivPairs(
+    leafClusterMap.image as HTMLCanvasElement,
+    0.006,
+    false,
+    null,
+    0.006,
+    false,
+    512
+  );
+
+  impastoMap.userData.derivMap = brushDerivMap;
+  impastoMap.userData.derivChannel = 0.0;
+  barkSmearMap.userData.derivMap = brushDerivMap;
+  barkSmearMap.userData.derivChannel = 1.0;
+  leafClusterMap.userData.derivMap = leafDerivMap;
+
   return {
     impastoMap,
     barkSmearMap,
@@ -444,6 +567,8 @@ export function createBrushTextureSet(renderer: THREE.WebGLRenderer): BrushTextu
     grassStrokeMap,
     paperGrainMap,
     softParticleMap,
+    brushDerivMap,
+    leafDerivMap,
     dispose: () => {
       impastoMap.dispose();
       barkSmearMap.dispose();
@@ -452,6 +577,8 @@ export function createBrushTextureSet(renderer: THREE.WebGLRenderer): BrushTextu
       grassStrokeMap.dispose();
       paperGrainMap.dispose();
       softParticleMap.dispose();
+      brushDerivMap.dispose();
+      leafDerivMap.dispose();
     },
   };
 }

@@ -78,6 +78,7 @@ void main() {
 
 export const FOLIAGE_FRAGMENT_SHADER = /* glsl */ `
 uniform sampler2D uLeafAtlas;
+uniform sampler2D uLeafDerivMap;
 uniform float uTime;
 uniform vec2 uWindDir;
 uniform vec3 uSunDir;
@@ -111,13 +112,18 @@ void main() {
 
   vec3 geomN = gl_FrontFacing ? normalize(vGeomNormal) : -normalize(vGeomNormal);
   vec3 N = normalize(mix(normalize(vCanopyNormal), geomN, 0.22));
-  float hL = texture2D(uLeafAtlas, uv - vec2(0.006, 0.0)).r;
-  float hR = texture2D(uLeafAtlas, uv + vec2(0.006, 0.0)).r;
-  float hD = texture2D(uLeafAtlas, uv - vec2(0.0, 0.006)).r;
-  float hU = texture2D(uLeafAtlas, uv + vec2(0.0, 0.006)).r;
   vec3 leafT, leafB;
   computeOrthoBasis(N, leafT, leafB);
-  N = applyTangentSlopeNormal(N, leafT, leafB, (hR - hL) * 2.4, (hU - hD) * 2.4, 0.16);
+  #ifdef USE_BAKED_DERIV
+    vec2 leafGrad = texture2D(uLeafDerivMap, uv).rg * (255.0 / 127.0) - (128.0 / 127.0);
+    N = applyTangentSlopeNormal(N, leafT, leafB, leafGrad.x * 2.4, leafGrad.y * 2.4, 0.16);
+  #else
+    float hL = texture2D(uLeafAtlas, uv - vec2(0.006, 0.0)).r;
+    float hR = texture2D(uLeafAtlas, uv + vec2(0.006, 0.0)).r;
+    float hD = texture2D(uLeafAtlas, uv - vec2(0.0, 0.006)).r;
+    float hU = texture2D(uLeafAtlas, uv + vec2(0.0, 0.006)).r;
+    N = applyTangentSlopeNormal(N, leafT, leafB, (hR - hL) * 2.4, (hU - hD) * 2.4, 0.16);
+  #endif
 
   // Lifted cool-teal inner core -> bright golden-sunlit outer crown tips
   vec3 coreCol = vInstanceColor * vec3(0.68, 0.74, 0.84);

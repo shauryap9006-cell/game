@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { FAST_NORMAL_MATRIX_GLSL, PAINTERLY_COMMON_GLSL, SharedPainterlyUniforms } from './painterlyChunks';
 
 export const SURFACE_VERTEX_SHADER = /* glsl */ `
@@ -106,6 +107,8 @@ void main() {
 
 export const SURFACE_FRAGMENT_SHADER = /* glsl */ `
 uniform sampler2D uBrushMap;
+uniform sampler2D uDerivMap;
+uniform float uDerivChannel;
 uniform sampler2D uAlphaMap;
 uniform float uUseAlphaMap;
 uniform vec3 uBaseColor;
@@ -146,12 +149,61 @@ ${PAINTERLY_COMMON_GLSL}
 vec3 sampleTriplanar(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
   vec3 blend = abs(n);
   blend = pow(blend, vec3(3.0));
-  blend /= (blend.x + blend.y + blend.z + 0.0001);
-  vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
-  vec3 cy = texture2D(tex, p.xz * scale + shimmer).rgb;
-  vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
-  return cx * blend.x + cy * blend.y + cz * blend.z;
+  #ifdef USE_BAKED_DERIV
+    vec3 activeMask = step(vec3(0.02), blend);
+    vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
+    vec3 acc = vec3(0.0);
+    if (normBlend.x > 0.0) acc += texture2D(tex, p.zy * scale + shimmer).rgb * normBlend.x;
+    if (normBlend.y > 0.0) acc += texture2D(tex, p.xz * scale + shimmer).rgb * normBlend.y;
+    if (normBlend.z > 0.0) acc += texture2D(tex, p.xy * scale + shimmer).rgb * normBlend.z;
+    return acc;
+  #else
+    blend /= (blend.x + blend.y + blend.z + 0.0001);
+    vec3 cx = texture2D(tex, p.zy * scale + shimmer).rgb;
+    vec3 cy = texture2D(tex, p.xz * scale + shimmer).rgb;
+    vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
+    return cx * blend.x + cy * blend.y + cz * blend.z;
+  #endif
 }
+
+#ifdef USE_BAKED_DERIV
+vec2 sampleTriplanarBakedGrad(
+  sampler2D derivTex,
+  float ch,
+  vec3 p,
+  vec3 n,
+  float scale,
+  vec2 shimmer,
+  vec3 T,
+  vec3 B,
+  float eps
+) {
+  vec3 blend = pow(abs(n), vec3(3.0));
+  vec3 activeMask = step(vec3(0.02), blend);
+  vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
+  float scaleFactor = (eps * scale) / 0.032;
+  vec2 outDiff = vec2(0.0);
+  if (normBlend.x > 0.0) {
+    vec4 s = texture2D(derivTex, p.zy * scale + shimmer);
+    vec2 g = (ch > 0.5 ? s.ba : s.rg) * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.x * (g.x * T.z + g.y * T.y);
+    outDiff.y += normBlend.x * (g.x * B.z + g.y * B.y);
+  }
+  if (normBlend.y > 0.0) {
+    vec4 s = texture2D(derivTex, p.xz * scale + shimmer);
+    vec2 g = (ch > 0.5 ? s.ba : s.rg) * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.y * (g.x * T.x + g.y * T.z);
+    outDiff.y += normBlend.y * (g.x * B.x + g.y * B.z);
+  }
+  if (normBlend.z > 0.0) {
+    vec4 s = texture2D(derivTex, p.xy * scale + shimmer);
+    vec2 g = (ch > 0.5 ? s.ba : s.rg) * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.z * (g.x * T.x + g.y * T.y);
+    outDiff.y += normBlend.z * (g.x * B.x + g.y * B.y);
+  }
+  return outDiff * scaleFactor;
+}
+#endif
 
 void main() {
   if (uUseAlphaMap > 0.5) {
@@ -188,11 +240,16 @@ void main() {
   vec3 surfT, surfB;
   computeOrthoBasis(N, surfT, surfB);
   float eps = clamp(0.032 / max(uBrushScale, 0.15), 0.014, 0.14);
-  float hL = sampleTriplanar(uBrushMap, vWorldPos - surfT * eps, N, uBrushScale, shimmer).r;
-  float hR = sampleTriplanar(uBrushMap, vWorldPos + surfT * eps, N, uBrushScale, shimmer).r;
-  float hD = sampleTriplanar(uBrushMap, vWorldPos - surfB * eps, N, uBrushScale, shimmer).r;
-  float hU = sampleTriplanar(uBrushMap, vWorldPos + surfB * eps, N, uBrushScale, shimmer).r;
-  vec3 impastoN = applyTangentSlopeNormal(N, surfT, surfB, (hR - hL) * 4.2, (hU - hD) * 4.2, 0.24);
+  #ifdef USE_BAKED_DERIV
+    vec2 dh = sampleTriplanarBakedGrad(uDerivMap, uDerivChannel, vWorldPos, N, uBrushScale, shimmer, surfT, surfB, eps);
+    vec3 impastoN = applyTangentSlopeNormal(N, surfT, surfB, dh.x * 4.2, dh.y * 4.2, 0.24);
+  #else
+    float hL = sampleTriplanar(uBrushMap, vWorldPos - surfT * eps, N, uBrushScale, shimmer).r;
+    float hR = sampleTriplanar(uBrushMap, vWorldPos + surfT * eps, N, uBrushScale, shimmer).r;
+    float hD = sampleTriplanar(uBrushMap, vWorldPos - surfB * eps, N, uBrushScale, shimmer).r;
+    float hU = sampleTriplanar(uBrushMap, vWorldPos + surfB * eps, N, uBrushScale, shimmer).r;
+    vec3 impastoN = applyTangentSlopeNormal(N, surfT, surfB, (hR - hL) * 4.2, (hU - hD) * 4.2, 0.24);
+  #endif
 
   float cloudSun = sampleCloudShadow(vWorldPos.xz, uTime, uWindDir);
   vec3 lit = applyPainterlyLighting(
@@ -252,12 +309,19 @@ export function createPainterlySurfaceMaterial(
     : base.clone().offsetHSL(0.03, 0.06, 0.09);
   const contrast = opts.strokeContrast ?? 0.65;
 
+  const derivMap = (opts.brushMap?.userData?.derivMap as THREE.Texture | undefined) ?? null;
+  const derivChannel = (opts.brushMap?.userData?.derivChannel as number | undefined) ?? 0.0;
+  const useBakedDeriv = PERF_FLAGS.opt_baked_brush_derivatives && derivMap !== null;
+
   return new THREE.ShaderMaterial({
     vertexShader: SURFACE_VERTEX_SHADER,
     fragmentShader: SURFACE_FRAGMENT_SHADER,
     side: opts.side ?? THREE.FrontSide,
+    defines: useBakedDeriv ? { USE_BAKED_DERIV: '' } : undefined,
     uniforms: {
       uBrushMap: { value: opts.brushMap },
+      uDerivMap: { value: derivMap ?? opts.brushMap },
+      uDerivChannel: { value: derivChannel },
       uAlphaMap: { value: opts.alphaMap ?? opts.brushMap },
       uUseAlphaMap: { value: opts.alphaMap ? 1.0 : 0.0 },
       uBaseColor: { value: base },
