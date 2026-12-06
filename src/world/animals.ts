@@ -1787,6 +1787,7 @@ export class WoodlandAnimals {
             act.animAccum = 0;
           }
         } else {
+          act.animAccum = 0;
           updateGltfLocomotion(act.gltfRig, loco, b.speed, safeDt);
         }
         continue;
@@ -2030,6 +2031,7 @@ export class WoodlandAnimals {
           fl.animAccum = 0;
         }
       } else {
+        fl.animAccum = 0;
         fl.mixer.update(safeDt);
       }
     }
@@ -2040,12 +2042,12 @@ export class WoodlandAnimals {
     for (const act of this.actors) {
       if (act.gltfRig) {
         act.gltfRig.mixer.stopAllAction();
-        act.gltfRig.mixer.uncacheRoot(act.gltfRig.mount);
+        act.gltfRig.mixer.uncacheRoot(act.gltfRig.mixer.getRoot());
       }
     }
     for (const fl of this.gltfFliers) {
       fl.mixer.stopAllAction();
-      fl.mixer.uncacheRoot(fl.root);
+      fl.mixer.uncacheRoot(fl.mixer.getRoot());
     }
     this.bag.dispose();
   }

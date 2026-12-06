@@ -556,7 +556,7 @@ export class MonsterManager {
   private releaseMonsterResources(m: ActiveMonster): void {
     if (!PERF_FLAGS.opt_dirty_uploads_anim_warmup) return;
     m.mixer.stopAllAction();
-    m.mixer.uncacheRoot(m.mount);
+    m.mixer.uncacheRoot(m.mixer.getRoot());
     for (let k = 0; k < m.meshes.length; k++) {
       const raw = m.meshes[k].material;
       if (Array.isArray(raw)) {
@@ -692,6 +692,7 @@ export class MonsterManager {
           m.animAccum = 0;
         }
       } else {
+        m.animAccum = 0;
         m.mixer.update(dt);
       }
 
