@@ -122,7 +122,7 @@ export class PaintedTerrain {
         chunk.position.set(cx, 0, cz);
         chunk.matrixAutoUpdate = false;
         chunk.updateMatrix();
-        chunk.receiveShadow = true;
+        chunk.receiveShadow = !PERF_FLAGS.opt_shadow_cull_cache;
         this.group.add(chunk);
       }
     }

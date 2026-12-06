@@ -12,6 +12,7 @@ import {
   isBenchRequested,
 } from '../bench/perfHarness';
 import { PainterlyPostPipeline } from '../core/postprocess';
+import { PERF_FLAGS } from '../core/perfFlags';
 import {
   BIOME_LABELS,
   BlueprintKind,
@@ -144,6 +145,10 @@ export class GameEngine {
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.settings.shadows;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    if (PERF_FLAGS.opt_shadow_cull_cache) {
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.renderer.setPixelRatio(this.computePixelRatio());
     this.renderer.setSize(width, height);
     this.renderer.domElement.style.display = 'block';
@@ -265,6 +270,9 @@ export class GameEngine {
             Object.assign(polled, synInput);
             this.stepPlaying(FIXED_DT, polled);
             if (!this.contextLost) {
+              if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled && this.world?.sky?.consumeShadowNeedsUpdate(true)) {
+                this.renderer.shadowMap.needsUpdate = true;
+              }
               this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
               this.renderSeq += 1;
               if (typeof document !== 'undefined' && this.world?.hero) {
@@ -315,7 +323,11 @@ export class GameEngine {
           this.setMode('photo');
         }
         this.cameraRig.setPhotoPose(camX, camY, camZ, targetX, targetY, targetZ, relativeToTerrain);
+        this.world.sky?.invalidateShadows();
         this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+        if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
       };
 
       (window as unknown as Record<string, unknown>).__verdantiaSim = {
@@ -548,6 +560,10 @@ export class GameEngine {
 
   public capturePhotoPng(): void {
     if (this.contextLost) return;
+    if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+      this.world?.sky?.invalidateShadows();
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
     const dataUrl = this.renderer.domElement.toDataURL('image/png');
     const a = document.createElement('a');
@@ -631,6 +647,9 @@ export class GameEngine {
       this.syncEquippedToolVisual();
     }
     this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
+    if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
 
     this.shared.uShimmerStrength.value = s.painterlyIntensity;
     this.post?.setSize(width, height, this.computePixelRatio());
@@ -799,6 +818,9 @@ export class GameEngine {
     }
 
     if (!this.contextLost) {
+      if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled && this.world?.sky?.consumeShadowNeedsUpdate(this.mode === 'playing')) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
       this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
       this.renderSeq += 1;
       if (typeof document !== 'undefined' && this.world?.hero) {

@@ -1687,7 +1687,7 @@ export class WoodlandAnimals {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(pos[0], pos[1], pos[2]);
       if (rot) m.rotation.set(rot[0], rot[1], rot[2]);
-      m.castShadow = true;
+      m.castShadow = !PERF_FLAGS.opt_shadow_cull_cache;
       parent.add(m);
       return m;
     };

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { SKY_FRAGMENT_SHADER, SKY_VERTEX_SHADER } from '../shaders/sky.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
@@ -149,6 +150,10 @@ export class SkyAndLighting {
   public readonly skyMesh: THREE.Mesh;
   private readonly skyMat: THREE.ShaderMaterial;
   private readonly shared: SharedPainterlyUniforms;
+  private readonly lastShadowHeroPos = new THREE.Vector3(Infinity, Infinity, Infinity);
+  private readonly lastShadowSunDir = new THREE.Vector3();
+  private shadowDirty = true;
+  private shadowFrameTick = 0;
 
   constructor(
     scene: THREE.Scene,
@@ -170,7 +175,7 @@ export class SkyAndLighting {
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 185;
+    this.sunLight.shadow.camera.far = PERF_FLAGS.opt_shadow_cull_cache ? 132 : 185;
     this.sunLight.shadow.bias = -0.0003;
     this.sunLight.shadow.normalBias = 0.018;
     scene.add(this.sunLight);
@@ -208,6 +213,24 @@ export class SkyAndLighting {
 
   public setShadowsEnabled(enabled: boolean, isSoftwareGl: boolean): void {
     this.sunLight.castShadow = enabled && !isSoftwareGl;
+    this.invalidateShadows();
+  }
+
+  public invalidateShadows(): void {
+    this.shadowDirty = true;
+    this.lastShadowHeroPos.set(Infinity, Infinity, Infinity);
+  }
+
+  public consumeShadowNeedsUpdate(isPlaying: boolean): boolean {
+    if (!this.sunLight.castShadow) return false;
+    if (this.shadowDirty) {
+      this.shadowDirty = false;
+      return true;
+    }
+    if (isPlaying && (this.shadowFrameTick++ & 1) === 0) {
+      return true;
+    }
+    return false;
   }
 
   public update(hour: number, cameraPos: THREE.Vector3, heroPos: THREE.Vector3, scene: THREE.Scene): void {
@@ -266,29 +289,45 @@ export class SkyAndLighting {
     // Update Three.js lights & follow hero with texel-snapped tight shadow frustum
     this.sunLight.color.copy(this.shared.uSunColor.value);
     this.sunLight.intensity = lerp(k0.sunIntensity, k1.sunIntensity, st);
-    this.sunLight.target.position.set(heroPos.x, heroPos.y, heroPos.z);
-    this.sunLight.position.set(
-      heroPos.x + this.shared.uSunDir.value.x * 68,
-      heroPos.y + this.shared.uSunDir.value.y * 68,
-      heroPos.z + this.shared.uSunDir.value.z * 68
-    );
-    this.sunLight.updateMatrixWorld();
-    this.sunLight.target.updateMatrixWorld();
 
-    const shadowCam = this.sunLight.shadow.camera;
-    shadowCam.position.copy(this.sunLight.position);
-    shadowCam.lookAt(this.sunLight.target.position);
-    shadowCam.updateMatrixWorld();
+    const movedSq = this.lastShadowHeroPos.distanceToSquared(heroPos);
+    const sunMovedSq = this.lastShadowSunDir.distanceToSquared(this.shared.uSunDir.value);
+    const shouldResnap =
+      !PERF_FLAGS.opt_shadow_cull_cache ||
+      this.shadowDirty ||
+      movedSq > 0.22 * 0.22 ||
+      sunMovedSq > 0.008 * 0.008;
 
-    const texelSize = (shadowCam.right - shadowCam.left) / Math.max(1, this.sunLight.shadow.mapSize.width);
-    _snapQuat.copy(shadowCam.quaternion).invert();
-    _snapVec.copy(heroPos).applyQuaternion(_snapQuat);
-    _snapVec.x -= Math.round(_snapVec.x / texelSize) * texelSize;
-    _snapVec.y -= Math.round(_snapVec.y / texelSize) * texelSize;
-    _snapVec.z = 0;
-    _snapVec.applyQuaternion(shadowCam.quaternion);
-    this.sunLight.target.position.sub(_snapVec);
-    this.sunLight.position.sub(_snapVec);
+    if (shouldResnap) {
+      this.lastShadowHeroPos.copy(heroPos);
+      this.lastShadowSunDir.copy(this.shared.uSunDir.value);
+      this.shadowDirty = true;
+
+      this.sunLight.target.position.set(heroPos.x, heroPos.y, heroPos.z);
+      this.sunLight.position.set(
+        heroPos.x + this.shared.uSunDir.value.x * 68,
+        heroPos.y + this.shared.uSunDir.value.y * 68,
+        heroPos.z + this.shared.uSunDir.value.z * 68
+      );
+      this.sunLight.updateMatrixWorld();
+      this.sunLight.target.updateMatrixWorld();
+
+      const shadowCam = this.sunLight.shadow.camera;
+      shadowCam.position.copy(this.sunLight.position);
+      shadowCam.lookAt(this.sunLight.target.position);
+      shadowCam.updateMatrixWorld();
+
+      const snapFactor = PERF_FLAGS.opt_shadow_cull_cache ? 4 : 1;
+      const texelSize = ((shadowCam.right - shadowCam.left) / Math.max(1, this.sunLight.shadow.mapSize.width)) * snapFactor;
+      _snapQuat.copy(shadowCam.quaternion).invert();
+      _snapVec.copy(heroPos).applyQuaternion(_snapQuat);
+      _snapVec.x -= Math.round(_snapVec.x / texelSize) * texelSize;
+      _snapVec.y -= Math.round(_snapVec.y / texelSize) * texelSize;
+      _snapVec.z = 0;
+      _snapVec.applyQuaternion(shadowCam.quaternion);
+      this.sunLight.target.position.sub(_snapVec);
+      this.sunLight.position.sub(_snapVec);
+    }
 
     this.hemiLight.color.copy(this.shared.uSkyColor.value);
     this.hemiLight.groundColor.copy(this.shared.uShadowTint.value);

@@ -2677,8 +2677,8 @@ export class ForestUndergrowth {
     const cSlatInst = this.bag.add(new THREE.InstancedMesh(crateSlatGeo, cratePineMat, maxCrates));
     const cIronInst = this.bag.add(new THREE.InstancedMesh(crateIronGeo, ironMat, maxCrates));
     cFrameInst.castShadow = true;
-    cSlatInst.castShadow = true;
-    cSlatInst.receiveShadow = true;
+    cSlatInst.castShadow = !PERF_FLAGS.opt_shadow_cull_cache;
+    cSlatInst.receiveShadow = !PERF_FLAGS.opt_shadow_cull_cache;
 
     const placed: PlacedCoord[] = [];
     const canPlaceProp = (x: number, z: number, r: number): { height: number } | null => {
