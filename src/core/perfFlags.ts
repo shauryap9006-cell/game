@@ -27,7 +27,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_framegraph_post: true,
   opt_dirty_uploads_anim_warmup: true,
   opt_ktx2_asset_cache: true,
-  opt_governor_ui_audio: false,
+  opt_governor_ui_audio: true,
 };
 
 function resolveFlags(): PerfFlags {

@@ -25,6 +25,7 @@ import {
   HotbarSlotId,
   HudSnapshot,
   LoadingProgress,
+  QualityPreset,
   ResourceKey,
 } from '../core/types';
 import { WindSystem } from '../core/wind';
@@ -106,6 +107,14 @@ export class GameEngine {
   private hudThrottleTimer = 0;
   private autoQualityTimer = 0;
   private smoothFps = 60;
+  private maxUserQuality: QualityPreset = 'high';
+  private lowFpsStreak = 0;
+  private highFpsStreak = 0;
+  private appliedRenderScale = -1;
+  private appliedQuality: QualityPreset | null = null;
+  private appliedHero: HeroId | null = null;
+  private appliedShadows: boolean | null = null;
+  private appliedMuted: boolean | null = null;
   private orbsCollected = 0;
   private wasGliding = false;
   private swimRippleTimer = 0;
@@ -612,8 +621,14 @@ export class GameEngine {
     Object.assign(this.settings, partial);
     if (partial.quality) {
       const preset = partial.quality;
+      this.maxUserQuality = preset;
+      this.lowFpsStreak = 0;
+      this.highFpsStreak = 0;
       this.settings.renderScale = preset === 'low' ? 0.75 : preset === 'medium' ? 0.9 : preset === 'high' ? 1.0 : 1.25;
       this.settings.shadows = preset !== 'low';
+    }
+    if (partial.timeOfDay !== undefined && this.worldReady && PERF_FLAGS.opt_shadow_cull_cache) {
+      this.world.sky.invalidateShadows();
     }
     this.applySettings(this.settings);
     this.callbacks.onSettingsChange({ ...this.settings });
@@ -634,28 +649,56 @@ export class GameEngine {
     this.world.hero.setEquippedTool(visual);
   }
 
-  private applySettings(s: GameSettings): void {
-    this.renderer.setPixelRatio(this.computePixelRatio());
+  private applySettings(s: GameSettings, isGovernorAdjust = false): void {
+    if (!isGovernorAdjust && this.appliedQuality === null) {
+      this.maxUserQuality = s.quality;
+    }
+
+    const useDeltaApply = PERF_FLAGS.opt_governor_ui_audio;
     const width = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
     const height = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
-    this.renderer.setSize(width, height);
+    const pr = this.computePixelRatio();
+
+    if (!useDeltaApply || Math.abs(this.appliedRenderScale - pr) > 1e-4) {
+      this.renderer.setPixelRatio(pr);
+      this.renderer.setSize(width, height);
+      this.post?.setSize(width, height, pr);
+      this.appliedRenderScale = pr;
+    }
 
     if (this.worldReady) {
-      this.world.sky.setShadowsEnabled(s.shadows, this.isSoftwareGl);
-      this.world.setGrassDensity(s.quality);
-      this.world.setHeroModel(s.hero);
-      this.syncEquippedToolVisual();
+      if (!useDeltaApply || this.appliedShadows !== s.shadows) {
+        this.world.sky.setShadowsEnabled(s.shadows, this.isSoftwareGl);
+      }
+      if (!useDeltaApply || this.appliedQuality !== s.quality) {
+        this.world.setGrassDensity(s.quality);
+      }
+      if (!useDeltaApply || this.appliedHero !== s.hero) {
+        this.world.setHeroModel(s.hero);
+        this.syncEquippedToolVisual();
+        this.appliedHero = s.hero;
+      }
     }
-    this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
-    if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
-      this.renderer.shadowMap.needsUpdate = true;
+
+    if (!useDeltaApply || this.appliedShadows !== s.shadows) {
+      this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
+      if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+      this.appliedShadows = s.shadows;
     }
 
     this.shared.uShimmerStrength.value = s.painterlyIntensity;
-    this.post?.setSize(width, height, this.computePixelRatio());
-    this.post?.setQuality(s.quality);
+    if (!useDeltaApply || this.appliedQuality !== s.quality) {
+      this.post?.setQuality(s.quality);
+      this.appliedQuality = s.quality;
+    }
     this.post?.setPainterlyIntensity(s.painterlyIntensity);
-    this.sound.setMuted(s.muted);
+
+    if (!useDeltaApply || this.appliedMuted !== s.muted) {
+      this.sound.setMuted(s.muted);
+      this.appliedMuted = s.muted;
+    }
   }
 
   private computePixelRatio(): number {
@@ -747,7 +790,42 @@ export class GameEngine {
     if (!this.benchMode && !this.isSoftwareGl && this.mode === 'playing') {
       this.smoothFps = this.smoothFps * 0.94 + (1 / rawDt) * 0.06;
       this.autoQualityTimer += dt;
-      if (this.autoQualityTimer > 6.0) {
+      if (PERF_FLAGS.opt_governor_ui_audio) {
+        if (this.autoQualityTimer > 4.0) {
+          this.autoQualityTimer = 0;
+          const order: QualityPreset[] = ['low', 'medium', 'high', 'ultra'];
+          const curIdx = order.indexOf(this.settings.quality);
+          const maxIdx = order.indexOf(this.maxUserQuality);
+          if (this.smoothFps < 24 && curIdx > 0) {
+            this.lowFpsStreak++;
+            this.highFpsStreak = 0;
+            if (this.lowFpsStreak >= 2) {
+              this.lowFpsStreak = 0;
+              const nextQ = order[curIdx - 1];
+              this.settings.quality = nextQ;
+              this.settings.renderScale = nextQ === 'low' ? 0.75 : nextQ === 'medium' ? 0.9 : 1.0;
+              this.settings.shadows = nextQ !== 'low';
+              this.applySettings(this.settings, true);
+              this.callbacks.onSettingsChange({ ...this.settings });
+            }
+          } else if (this.smoothFps > 52 && curIdx < maxIdx) {
+            this.highFpsStreak++;
+            this.lowFpsStreak = 0;
+            if (this.highFpsStreak >= 2) {
+              this.highFpsStreak = 0;
+              const nextQ = order[curIdx + 1];
+              this.settings.quality = nextQ;
+              this.settings.renderScale = nextQ === 'medium' ? 0.9 : nextQ === 'high' ? 1.0 : 1.25;
+              this.settings.shadows = true;
+              this.applySettings(this.settings, true);
+              this.callbacks.onSettingsChange({ ...this.settings });
+            }
+          } else {
+            this.lowFpsStreak = 0;
+            this.highFpsStreak = 0;
+          }
+        }
+      } else if (this.autoQualityTimer > 6.0) {
         this.autoQualityTimer = 0;
         if (this.smoothFps < 26 && this.settings.quality === 'ultra') {
           this.updateSettings({ quality: 'high' });
@@ -1317,6 +1395,13 @@ export class GameEngine {
 
   private handleContextRestored = (): void => {
     this.contextLost = false;
+    if (PERF_FLAGS.opt_governor_ui_audio) {
+      this.handleResize();
+      if (this.worldReady) {
+        this.world.sky.invalidateShadows();
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
   };
 
   public dispose(): void {
