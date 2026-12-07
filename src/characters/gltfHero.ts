@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { HeldItemVisualKind, HeroId } from '../core/types';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { PERF_FLAGS } from '../core/perfFlags';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 
 export type HeroGltfAnimKey =
   | 'idle'
@@ -219,9 +220,17 @@ function configureHeroHierarchy(
     if (!isObjectAndAncestorsVisible(mesh)) return;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      mesh.geometry?.computeBoundingSphere();
+      if (mesh.geometry?.boundingSphere) {
+        mesh.geometry.boundingSphere.radius *= 1.45;
+      }
+      mesh.frustumCulled = true;
+    } else {
+      mesh.frustumCulled = false;
+    }
     outMeshes.push(mesh);
-    if (mesh.geometry) bag.add(mesh.geometry);
+    if (mesh.geometry && !mesh.geometry.userData?.sharedCached) bag.add(mesh.geometry);
 
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const clonedMats: THREE.Material[] = [];
@@ -274,7 +283,10 @@ function getToolTemplate(kind: HeldItemVisualKind): Promise<THREE.Object3D> {
   let pending = toolTemplateCache.get(kind);
   if (!pending) {
     const loader = createConfiguredGltfLoader();
-    pending = loader.loadAsync(TOOL_URLS[kind]).then((gltf) => {
+    pending = (PERF_FLAGS.opt_ktx2_asset_cache
+      ? loadSharedGltf(TOOL_URLS[kind], loader)
+      : loader.loadAsync(TOOL_URLS[kind])
+    ).then((gltf) => {
       const box = new THREE.Box3().setFromObject(gltf.scene);
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(0.001, size.x, size.y, size.z);
@@ -291,7 +303,10 @@ function getToolTemplate(kind: HeldItemVisualKind): Promise<THREE.Object3D> {
         m.castShadow = true;
         m.receiveShadow = false;
         const mats = Array.isArray(m.material) ? m.material : [m.material];
-        for (const mat of mats) {
+        const clonedMats: THREE.Material[] = [];
+        for (const orig of mats) {
+          if (!orig) continue;
+          const mat = orig.clone();
           if (mat instanceof THREE.MeshStandardMaterial) {
             mat.metalness = Math.min(mat.metalness, 0.15);
             mat.roughness = Math.max(mat.roughness, 0.72);
@@ -300,6 +315,12 @@ function getToolTemplate(kind: HeldItemVisualKind): Promise<THREE.Object3D> {
               mat.emissiveIntensity = 0.45;
             }
           }
+          clonedMats.push(mat);
+        }
+        if (Array.isArray(m.material)) {
+          m.material = clonedMats;
+        } else if (clonedMats[0]) {
+          m.material = clonedMats[0];
         }
       });
       return wrapper;
@@ -321,12 +342,31 @@ const templateCache = new Map<
   }>
 >();
 
+const heroLruOrder: HeroId[] = [];
+const MAX_CACHED_HERO_TEMPLATES = 2;
+
 export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
+  const touchLru = (heroId: HeroId) => {
+    const idx = heroLruOrder.indexOf(heroId);
+    if (idx !== -1) heroLruOrder.splice(idx, 1);
+    heroLruOrder.push(heroId);
+    if (PERF_FLAGS.opt_ktx2_asset_cache && heroLruOrder.length > MAX_CACHED_HERO_TEMPLATES) {
+      const oldest = heroLruOrder.shift();
+      if (oldest && oldest !== heroId) {
+        // Evict normalized wrapper reference without disposing shared GLTF GPU buffers still used by active rigs
+        templateCache.delete(oldest);
+      }
+    }
+  };
+
   let pending = templateCache.get(id);
   if (!pending) {
     const cfg = HERO_CONFIGS[id];
     const loader = createConfiguredGltfLoader();
-    pending = loader.loadAsync(cfg.url).then((gltf) => {
+    const rawLoader = PERF_FLAGS.opt_ktx2_asset_cache
+      ? loadSharedGltf(cfg.url, loader)
+      : loader.loadAsync(cfg.url);
+    pending = rawLoader.then((gltf) => {
       const scene = gltf.scene;
       hideNodesByName(scene, cfg.hiddenNodes);
       const tmpMixer = new THREE.AnimationMixer(scene);
@@ -350,6 +390,7 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     });
     templateCache.set(id, pending);
   }
+  touchLru(id);
 
   const tpl = await pending;
   const bag = new Set<{ dispose: () => void }>();

@@ -12,6 +12,7 @@ import {
   isBenchRequested,
 } from '../bench/perfHarness';
 import { PainterlyPostPipeline } from '../core/postprocess';
+import { PERF_FLAGS } from '../core/perfFlags';
 import {
   BIOME_LABELS,
   BlueprintKind,
@@ -24,6 +25,7 @@ import {
   HotbarSlotId,
   HudSnapshot,
   LoadingProgress,
+  QualityPreset,
   ResourceKey,
 } from '../core/types';
 import { WindSystem } from '../core/wind';
@@ -105,6 +107,18 @@ export class GameEngine {
   private hudThrottleTimer = 0;
   private autoQualityTimer = 0;
   private smoothFps = 60;
+  private maxUserQuality: QualityPreset = 'high';
+  private userShadowsPref = true;
+  private lowFpsStreak = 0;
+  private highFpsStreak = 0;
+  private appliedRenderScale = -1;
+  private appliedPostRenderScale = -1;
+  private appliedWorldQuality: QualityPreset | null = null;
+  private appliedPostQuality: QualityPreset | null = null;
+  private appliedHero: HeroId | null = null;
+  private appliedWorldShadows: boolean | null = null;
+  private appliedRendererShadows: boolean | null = null;
+  private appliedMuted: boolean | null = null;
   private orbsCollected = 0;
   private wasGliding = false;
   private swimRippleTimer = 0;
@@ -144,6 +158,10 @@ export class GameEngine {
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.settings.shadows;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    if (PERF_FLAGS.opt_shadow_cull_cache) {
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.renderer.setPixelRatio(this.computePixelRatio());
     this.renderer.setSize(width, height);
     this.renderer.domElement.style.display = 'block';
@@ -265,6 +283,9 @@ export class GameEngine {
             Object.assign(polled, synInput);
             this.stepPlaying(FIXED_DT, polled);
             if (!this.contextLost) {
+              if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled && this.world?.sky?.consumeShadowNeedsUpdate(true)) {
+                this.renderer.shadowMap.needsUpdate = true;
+              }
               this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
               this.renderSeq += 1;
               if (typeof document !== 'undefined' && this.world?.hero) {
@@ -315,7 +336,11 @@ export class GameEngine {
           this.setMode('photo');
         }
         this.cameraRig.setPhotoPose(camX, camY, camZ, targetX, targetY, targetZ, relativeToTerrain);
+        this.world.sky?.invalidateShadows();
         this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+        if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
       };
 
       (window as unknown as Record<string, unknown>).__verdantiaSim = {
@@ -548,6 +573,10 @@ export class GameEngine {
 
   public capturePhotoPng(): void {
     if (this.contextLost) return;
+    if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+      this.world?.sky?.invalidateShadows();
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
     const dataUrl = this.renderer.domElement.toDataURL('image/png');
     const a = document.createElement('a');
@@ -596,8 +625,17 @@ export class GameEngine {
     Object.assign(this.settings, partial);
     if (partial.quality) {
       const preset = partial.quality;
+      this.maxUserQuality = preset;
+      this.lowFpsStreak = 0;
+      this.highFpsStreak = 0;
       this.settings.renderScale = preset === 'low' ? 0.75 : preset === 'medium' ? 0.9 : preset === 'high' ? 1.0 : 1.25;
       this.settings.shadows = preset !== 'low';
+      this.userShadowsPref = this.settings.shadows;
+    } else if (partial.shadows !== undefined) {
+      this.userShadowsPref = partial.shadows;
+    }
+    if (partial.timeOfDay !== undefined && this.worldReady && PERF_FLAGS.opt_shadow_cull_cache) {
+      this.world.sky.invalidateShadows();
     }
     this.applySettings(this.settings);
     this.callbacks.onSettingsChange({ ...this.settings });
@@ -618,25 +656,62 @@ export class GameEngine {
     this.world.hero.setEquippedTool(visual);
   }
 
-  private applySettings(s: GameSettings): void {
-    this.renderer.setPixelRatio(this.computePixelRatio());
+  private applySettings(s: GameSettings, isGovernorAdjust = false): void {
+    if (!isGovernorAdjust && this.appliedWorldQuality === null) {
+      this.maxUserQuality = s.quality;
+      this.userShadowsPref = s.shadows;
+    }
+
+    const useDeltaApply = PERF_FLAGS.opt_governor_ui_audio;
     const width = Math.max(1, this.mountEl.clientWidth || window.innerWidth);
     const height = Math.max(1, this.mountEl.clientHeight || window.innerHeight);
-    this.renderer.setSize(width, height);
+    const pr = this.computePixelRatio();
+
+    if (!useDeltaApply || Math.abs(this.appliedRenderScale - pr) > 1e-4) {
+      this.renderer.setPixelRatio(pr);
+      this.renderer.setSize(width, height);
+      this.appliedRenderScale = pr;
+    }
+    if (this.post && (!useDeltaApply || Math.abs(this.appliedPostRenderScale - pr) > 1e-4)) {
+      this.post.setSize(width, height, pr);
+      this.appliedPostRenderScale = pr;
+    }
 
     if (this.worldReady) {
-      this.world.sky.setShadowsEnabled(s.shadows, this.isSoftwareGl);
-      this.world.setGrassDensity(s.quality);
-      this.world.setHeroModel(s.hero);
-      this.syncEquippedToolVisual();
+      if (!useDeltaApply || this.appliedWorldShadows !== s.shadows) {
+        this.world.sky.setShadowsEnabled(s.shadows, this.isSoftwareGl);
+        this.appliedWorldShadows = s.shadows;
+      }
+      if (!useDeltaApply || this.appliedWorldQuality !== s.quality) {
+        this.world.setGrassDensity(s.quality);
+        this.appliedWorldQuality = s.quality;
+      }
+      if (!useDeltaApply || this.appliedHero !== s.hero) {
+        this.world.setHeroModel(s.hero);
+        this.syncEquippedToolVisual();
+        this.appliedHero = s.hero;
+      }
     }
-    this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
+
+    if (!useDeltaApply || this.appliedRendererShadows !== s.shadows) {
+      this.renderer.shadowMap.enabled = s.shadows && !this.isSoftwareGl;
+      if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+      this.appliedRendererShadows = s.shadows;
+    }
 
     this.shared.uShimmerStrength.value = s.painterlyIntensity;
-    this.post?.setSize(width, height, this.computePixelRatio());
-    this.post?.setQuality(s.quality);
+    if (this.post && (!useDeltaApply || this.appliedPostQuality !== s.quality)) {
+      this.post.setQuality(s.quality);
+      this.appliedPostQuality = s.quality;
+    }
     this.post?.setPainterlyIntensity(s.painterlyIntensity);
-    this.sound.setMuted(s.muted);
+
+    if (!useDeltaApply || this.appliedMuted !== s.muted) {
+      this.sound.setMuted(s.muted);
+      this.appliedMuted = s.muted;
+    }
   }
 
   private computePixelRatio(): number {
@@ -726,9 +801,45 @@ export class GameEngine {
     const dt = this.benchMode ? FIXED_DT : Math.min(rawDt, 0.05);
 
     if (!this.benchMode && !this.isSoftwareGl && this.mode === 'playing') {
-      this.smoothFps = this.smoothFps * 0.94 + (1 / rawDt) * 0.06;
+      const clampedFpsDt = Math.max(0.008, Math.min(rawDt, 0.25));
+      this.smoothFps = this.smoothFps * 0.94 + (1 / clampedFpsDt) * 0.06;
       this.autoQualityTimer += dt;
-      if (this.autoQualityTimer > 6.0) {
+      if (PERF_FLAGS.opt_governor_ui_audio) {
+        if (this.autoQualityTimer > 4.0) {
+          this.autoQualityTimer = 0;
+          const order: QualityPreset[] = ['low', 'medium', 'high', 'ultra'];
+          const curIdx = order.indexOf(this.settings.quality);
+          const maxIdx = order.indexOf(this.maxUserQuality);
+          if (this.smoothFps < 24 && curIdx > 0) {
+            this.lowFpsStreak++;
+            this.highFpsStreak = 0;
+            if (this.lowFpsStreak >= 2) {
+              this.lowFpsStreak = 0;
+              const nextQ = order[curIdx - 1];
+              this.settings.quality = nextQ;
+              this.settings.renderScale = nextQ === 'low' ? 0.75 : nextQ === 'medium' ? 0.9 : 1.0;
+              this.settings.shadows = this.userShadowsPref && nextQ !== 'low';
+              this.applySettings(this.settings, true);
+              this.callbacks.onSettingsChange({ ...this.settings });
+            }
+          } else if (this.smoothFps > 52 && curIdx < maxIdx) {
+            this.highFpsStreak++;
+            this.lowFpsStreak = 0;
+            if (this.highFpsStreak >= 2) {
+              this.highFpsStreak = 0;
+              const nextQ = order[curIdx + 1];
+              this.settings.quality = nextQ;
+              this.settings.renderScale = nextQ === 'medium' ? 0.9 : nextQ === 'high' ? 1.0 : 1.25;
+              this.settings.shadows = this.userShadowsPref;
+              this.applySettings(this.settings, true);
+              this.callbacks.onSettingsChange({ ...this.settings });
+            }
+          } else {
+            this.lowFpsStreak = 0;
+            this.highFpsStreak = 0;
+          }
+        }
+      } else if (this.autoQualityTimer > 6.0) {
         this.autoQualityTimer = 0;
         if (this.smoothFps < 26 && this.settings.quality === 'ultra') {
           this.updateSettings({ quality: 'high' });
@@ -799,6 +910,9 @@ export class GameEngine {
     }
 
     if (!this.contextLost) {
+      if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled && this.world?.sky?.consumeShadowNeedsUpdate(this.mode === 'playing')) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
       this.post.render(this.renderer, this.scene, this.cameraRig.camera, this.simTime);
       this.renderSeq += 1;
       if (typeof document !== 'undefined' && this.world?.hero) {
@@ -890,13 +1004,19 @@ export class GameEngine {
       this.activeBlueprint,
       this._heroPos,
       stNow.yaw,
-      this.world.obstacles
+      this.world.obstacles,
+      this.world.obstacleGrid
     );
 
     // Primary swing / harvest / build action (Left-Click / F)
     if (inp.attackJustPressed && this.attackCooldown <= 0) {
       if (this.activeSlot === 4) {
-        const res = this.world.buildings.placeActiveGhost(this.activeBlueprint, this.inventory, this.world.obstacles);
+        const res = this.world.buildings.placeActiveGhost(
+          this.activeBlueprint,
+          this.inventory,
+          this.world.obstacles,
+          this.world.obstacleGrid
+        );
         if (res.ok) {
           this.world.hero.triggerAction('pickup', 0.35);
           this.sound.playBuildHammer();
@@ -1030,7 +1150,10 @@ export class GameEngine {
           crouchHeld: inp.crouchHeld,
           crouchJustPressed: crouchEdge,
         },
-        this.world.obstacles
+        this.world.obstacles,
+        undefined,
+        undefined,
+        this.world.obstacleGrid
       );
       jumpEdge = false;
       crouchEdge = false;
@@ -1073,7 +1196,8 @@ export class GameEngine {
       inp.lookDeltaX,
       inp.lookDeltaY,
       inp.zoomDelta,
-      this.world.allTrees
+      this.world.allTrees,
+      this.world.treeGrid
     );
 
     const simRes = this.world.updateSimulation(this.scene, this.shared, this.wind, this.settings, {
@@ -1285,6 +1409,13 @@ export class GameEngine {
 
   private handleContextRestored = (): void => {
     this.contextLost = false;
+    if (PERF_FLAGS.opt_governor_ui_audio) {
+      this.handleResize();
+      if (this.worldReady) {
+        this.world.sky.invalidateShadows();
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
   };
 
   public dispose(): void {

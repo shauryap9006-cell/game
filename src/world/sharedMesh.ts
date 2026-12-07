@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { FOLIAGE_FRAGMENT_SHADER, FOLIAGE_VERTEX_SHADER } from '../shaders/foliage.glsl';
+import { getBakedDerivTexture } from '../textures/brushAtlas';
 
 export interface Disposable {
   dispose(): void;
@@ -22,6 +24,10 @@ export class DisposableBag implements Disposable {
     for (const item of items) {
       this.items.add(item);
     }
+  }
+
+  public delete(item: Disposable): void {
+    this.items.delete(item);
   }
 
   public dispose(): void {
@@ -75,7 +81,7 @@ export function addPaintedMesh(
  * with curved leaf-cloud cupping so tree crowns look plush and volumetric up close
  * and from overhead/underneath angles while staying lean for instancing.
  */
-export function createCanopyCardGeometry(): THREE.BufferGeometry {
+export function createCanopyCardGeometry(lowDetail = false): THREE.BufferGeometry {
   const planes: THREE.BufferGeometry[] = [];
   const configs: Array<[number, number, number]> = [
     [0.0, 0.22, 0.0],
@@ -87,13 +93,35 @@ export function createCanopyCardGeometry(): THREE.BufferGeometry {
 
   for (let i = 0; i < configs.length; i++) {
     const [ry, rx, rz] = configs[i];
-    const p = new THREE.PlaneGeometry(1.06, 1.06, 2, 2);
-    const pos = p.attributes.position as THREE.BufferAttribute;
-    for (let v = 0; v < pos.count; v++) {
-      const vx = pos.getX(v);
-      const vy = pos.getY(v);
-      const r2 = Math.min(1, (vx * vx + vy * vy) * 2.2);
-      pos.setZ(v, (1 - r2) * 0.22);
+    let p: THREE.BufferGeometry;
+    if (lowDetail) {
+      // 5-vertex 4-triangle domed card for distant canopy LOD sectors (-50% tris)
+      p = new THREE.BufferGeometry();
+      const h = 0.53;
+      p.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute(
+          [
+            -h, -h, 0,
+             h, -h, 0,
+             h,  h, 0,
+            -h,  h, 0,
+             0,  0, 0.22,
+          ],
+          3
+        )
+      );
+      p.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1, 0.5, 0.5], 2));
+      p.setIndex([0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]);
+    } else {
+      p = new THREE.PlaneGeometry(1.06, 1.06, 2, 2);
+      const pos = p.attributes.position as THREE.BufferAttribute;
+      for (let v = 0; v < pos.count; v++) {
+        const vx = pos.getX(v);
+        const vy = pos.getY(v);
+        const r2 = Math.min(1, (vx * vx + vy * vy) * 2.2);
+        pos.setZ(v, (1 - r2) * 0.22);
+      }
     }
     p.rotateY(ry);
     p.rotateX(rx);
@@ -332,9 +360,13 @@ export function createFoliageMaterial(
   leafAtlas: THREE.Texture,
   bag?: DisposableBag
 ): THREE.ShaderMaterial {
+  const leafDeriv = getBakedDerivTexture(leafAtlas);
+  const useBaked = PERF_FLAGS.opt_baked_brush_derivatives && leafDeriv !== null;
   const mat = new THREE.ShaderMaterial({
+    defines: useBaked ? { USE_BAKED_DERIV: '' } : undefined,
     uniforms: {
       uLeafAtlas: { value: leafAtlas },
+      uLeafDerivMap: { value: leafDeriv ?? leafAtlas },
       uTime: shared.uTime,
       uWindDir: shared.uWindDir,
       uWindStrength: shared.uWindStrength,
@@ -386,7 +418,7 @@ export function createCanopyCloudInstancedMesh(
   const leafDepths = new Float32Array(total);
   const phases = new Float32Array(total);
   const inst = new THREE.InstancedMesh(cardGeo, material, total);
-  inst.frustumCulled = false;
+  inst.frustumCulled = PERF_FLAGS.opt_draw_batching_culling;
 
   const dummy = new THREE.Object3D();
   for (let i = 0; i < total; i++) {
@@ -410,6 +442,11 @@ export function createCanopyCloudInstancedMesh(
   cardGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phases, 1));
   inst.instanceMatrix.needsUpdate = true;
   if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  if (PERF_FLAGS.opt_draw_batching_culling) {
+    inst.computeBoundingSphere();
+    if (inst.boundingSphere) inst.boundingSphere.radius += 3.5;
+    inst.matrixAutoUpdate = false;
+  }
   return inst;
 }
 

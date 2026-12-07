@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { TreeCollider } from '../core/types';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
@@ -13,6 +14,7 @@ import {
   getWalkableHeight,
 } from '../utils/noise';
 import { SeededRandom } from '../utils/random';
+import { consolidateStaticMeshesByMaterial } from './batchUtils';
 import {
   CanopyClusterSpec,
   DisposableBag,
@@ -68,6 +70,14 @@ export class ForestLandmarks {
   private readonly chimneyPuffs: Array<{ mesh: THREE.Mesh; basePos: THREE.Vector3; phase: number }> = [];
   private readonly campfireFlames: Array<{ mesh: THREE.Mesh; baseY: number; phase: number }> = [];
   private readonly lanternHalos: THREE.Mesh[] = [];
+  private readonly staticHaloRefs: Array<{ parent: THREE.Object3D; mesh: THREE.Mesh; scale: number }> = [];
+  private staticHaloMat: THREE.ShaderMaterial | null = null;
+  private orbCoreInst: THREE.InstancedMesh | null = null;
+  private orbRingInst: THREE.InstancedMesh | null = null;
+  private orbInnerRingInst: THREE.InstancedMesh | null = null;
+  private readonly orbDummy = new THREE.Object3D();
+  private readonly orbChildDummy = new THREE.Object3D();
+  private readonly orbWorkMat = new THREE.Matrix4();
   private lanternHaloMat: THREE.MeshBasicMaterial | null = null;
   private lanternHaloGeo: THREE.BufferGeometry | null = null;
   private windmillRotor: THREE.Group | null = null;
@@ -102,22 +112,117 @@ export class ForestLandmarks {
       shared,
       brushes,
       this.bag,
-      (parent, x, y, z, scale) => this.addLanternHalo(parent, x, y, z, scale)
+      (parent, x, y, z, scale) => this.addLanternHalo(parent, x, y, z, scale, false)
     );
     this.buildWindUpdraftVortices(shared, brushes);
     this.buildTrailWaystones(shared, brushes);
     this.buildCollectibleOrbs(shared, brushes);
+
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      this.consolidateStaticLandmarks(brushes);
+    }
+
     scene.add(this.group);
   }
 
-  private addLanternHalo(parent: THREE.Object3D, x: number, y: number, z: number, scale = 1.0): void {
+  private consolidateStaticLandmarks(brushes: BrushTextureSet): void {
+    this.group.updateMatrixWorld(true);
+
+    // 1. Consolidate static landmark halos into 1 GPU spherical-billboard InstancedMesh
+    if (this.staticHaloRefs.length > 0 && this.lanternHaloGeo) {
+      this.staticHaloMat = this.bag.add(
+        new THREE.ShaderMaterial({
+          uniforms: {
+            uMap: { value: brushes.softParticleMap },
+            uColor: { value: new THREE.Color(0xffd278) },
+            uOpacity: { value: 0.42 },
+          },
+          vertexShader: /* glsl */ `
+            varying vec2 vUv;
+            void main() {
+              vUv = uv;
+              vec3 center = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+              float sc = length(instanceMatrix[0].xyz);
+              vec3 zAxis = normalize(cameraPosition - center);
+              vec3 upRef = abs(zAxis.y) > 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+              vec3 xAxis = normalize(cross(upRef, zAxis));
+              vec3 yAxis = cross(zAxis, xAxis);
+              vec3 wp = center + (xAxis * position.x + yAxis * position.y) * sc;
+              gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+            }
+          `,
+          fragmentShader: /* glsl */ `
+            uniform sampler2D uMap;
+            uniform vec3 uColor;
+            uniform float uOpacity;
+            varying vec2 vUv;
+            void main() {
+              vec4 tex = texture2D(uMap, vUv);
+              gl_FragColor = vec4(uColor * tex.rgb, tex.a * uOpacity);
+              #include <tonemapping_fragment>
+              #include <colorspace_fragment>
+            }
+          `,
+          transparent: true,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+        })
+      );
+
+      const inst = this.bag.add(new THREE.InstancedMesh(this.lanternHaloGeo, this.staticHaloMat, this.staticHaloRefs.length));
+      inst.renderOrder = 4;
+      inst.frustumCulled = false;
+      inst.matrixAutoUpdate = false;
+      const wPos = new THREE.Vector3();
+      const mat = new THREE.Matrix4();
+      const quat = new THREE.Quaternion();
+      const scl = new THREE.Vector3();
+      for (let i = 0; i < this.staticHaloRefs.length; i++) {
+        const ref = this.staticHaloRefs[i];
+        ref.mesh.getWorldPosition(wPos);
+        scl.setScalar(ref.scale);
+        mat.compose(wPos, quat, scl);
+        inst.setMatrixAt(i, mat);
+        ref.parent.remove(ref.mesh);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      this.group.add(inst);
+    }
+
+    // 2. Merge windmill rotor spars/sails internally while keeping pivot animated
+    const emptySkip = new Set<THREE.Object3D>();
+    if (this.windmillRotor) {
+      consolidateStaticMeshesByMaterial(this.windmillRotor, emptySkip, this.bag, 0);
+    }
+
+    // 3. Batch static landmark meshes across 140m spatial cells while keeping dynamic nodes intact
+    const skipNodes = new Set<THREE.Object3D>();
+    for (const vm of this.villageStructures.getMountNodes()) skipNodes.add(vm);
+    if (this.windmillRotor) skipNodes.add(this.windmillRotor);
+    for (const v of this.vines) skipNodes.add(v);
+    for (const c of this.chimneyPuffs) skipNodes.add(c.mesh);
+    for (const u of this.updraftRings) skipNodes.add(u.mesh);
+    for (const f of this.campfireFlames) skipNodes.add(f.mesh);
+    for (const o of this.orbs) skipNodes.add(o.mesh);
+    for (const h of this.lanternHalos) skipNodes.add(h);
+    consolidateStaticMeshesByMaterial(this.group, skipNodes, this.bag, 140);
+    this.group.matrixAutoUpdate = false;
+  }
+
+  private addLanternHalo(parent: THREE.Object3D, x: number, y: number, z: number, scale = 1.0, isStatic = true): void {
     if (!this.lanternHaloMat || !this.lanternHaloGeo) return;
     const m = new THREE.Mesh(this.lanternHaloGeo, this.lanternHaloMat);
     m.position.set(x, y, z);
     m.scale.setScalar(scale);
     m.renderOrder = 4;
     parent.add(m);
-    this.lanternHalos.push(m);
+    if (isStatic && PERF_FLAGS.opt_draw_batching_culling) {
+      this.staticHaloRefs.push({ parent, mesh: m, scale });
+    } else {
+      this.lanternHalos.push(m);
+    }
   }
 
   private buildGreatElderTree(shared: SharedPainterlyUniforms, brushes: BrushTextureSet): TreeCollider {
@@ -1662,6 +1767,25 @@ export class ForestLandmarks {
     const orbMat = this.bag.add(createPainterlySurfaceMaterial(shared, { baseColor: 0xffe478, accentColor: 0xffffff, emissiveColor: 0xffc847, emissiveStrength: 1.15, nightEmissiveBoost: 1.6, brushMap: brushes.impastoMap, brushScale: 1.2, rimStrength: 0.7 }));
     const ringMat = this.bag.add(createPainterlySurfaceMaterial(shared, { baseColor: 0x7ef2e6, accentColor: 0xfff3c4, emissiveColor: 0x5be8d8, emissiveStrength: 0.85, nightEmissiveBoost: 1.8, brushMap: brushes.impastoMap, brushScale: 1.0, rimStrength: 0.5 }));
 
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      const n = orbCoords.length;
+      this.orbCoreInst = this.bag.add(new THREE.InstancedMesh(coreGeo, orbMat, n));
+      this.orbRingInst = this.bag.add(new THREE.InstancedMesh(ringGeo, ringMat, n));
+      this.orbInnerRingInst = this.bag.add(new THREE.InstancedMesh(innerRingGeo, orbMat, n));
+      this.orbCoreInst.frustumCulled = false;
+      this.orbRingInst.frustumCulled = false;
+      this.orbInnerRingInst.frustumCulled = false;
+      this.group.add(this.orbCoreInst, this.orbRingInst, this.orbInnerRingInst);
+
+      const dummyHolder = new THREE.Group();
+      for (let i = 0; i < n; i++) {
+        const [ox, oz] = orbCoords[i];
+        const baseY = getWalkableHeight(ox, oz) + 1.45;
+        this.orbs.push({ id: i + 1, position: new THREE.Vector3(ox, baseY, oz), baseY, collected: false, mesh: dummyHolder, phase: i * 0.85 });
+      }
+      return;
+    }
+
     for (let i = 0; i < orbCoords.length; i++) {
       const [ox, oz] = orbCoords[i];
       const baseY = getWalkableHeight(ox, oz) + 1.45;
@@ -1724,8 +1848,12 @@ export class ForestLandmarks {
       f.mesh.position.y = f.baseY + (flicker - 1) * 0.15;
     }
 
+    const haloOpacity = 0.22 + nightFactor * 0.46 + Math.sin(time * 3.1) * 0.04;
     if (this.lanternHaloMat) {
-      this.lanternHaloMat.opacity = 0.22 + nightFactor * 0.46 + Math.sin(time * 3.1) * 0.04;
+      this.lanternHaloMat.opacity = haloOpacity;
+    }
+    if (this.staticHaloMat) {
+      this.staticHaloMat.uniforms.uOpacity.value = haloOpacity;
     }
     this.villageStructures.update(nightFactor);
     if (cameraPos) {
@@ -1736,6 +1864,58 @@ export class ForestLandmarks {
 
     let newlyCollected: CollectibleOrb | null = null;
     let collectedCount = 0;
+
+    if (this.orbCoreInst && this.orbRingInst && this.orbInnerRingInst) {
+      let dirty = false;
+      for (let i = 0; i < this.orbs.length; i++) {
+        const orb = this.orbs[i];
+        if (orb.collected) {
+          collectedCount++;
+          continue;
+        }
+        const bob = Math.sin(time * 2.2 + orb.phase) * 0.28;
+        const curY = orb.baseY + bob;
+        const dx = orb.position.x - heroPos.x;
+        const dy = curY - heroPos.y;
+        const dz = orb.position.z - heroPos.z;
+        if (dx * dx + dy * dy + dz * dz < 2.05 * 2.05) {
+          orb.collected = true;
+          newlyCollected = orb;
+          collectedCount++;
+          this.orbWorkMat.makeScale(0, 0, 0);
+          this.orbCoreInst.setMatrixAt(i, this.orbWorkMat);
+          this.orbRingInst.setMatrixAt(i, this.orbWorkMat);
+          this.orbInnerRingInst.setMatrixAt(i, this.orbWorkMat);
+          dirty = true;
+          continue;
+        }
+
+        this.orbDummy.position.set(orb.position.x, curY, orb.position.z);
+        this.orbDummy.rotation.set(0, time * 1.2 + orb.phase, 0);
+        this.orbDummy.scale.setScalar(1);
+        this.orbDummy.updateMatrix();
+        this.orbCoreInst.setMatrixAt(i, this.orbDummy.matrix);
+
+        this.orbChildDummy.position.set(0, 0, 0);
+        this.orbChildDummy.rotation.set(Math.PI * 0.35, 0, time * 1.8);
+        this.orbChildDummy.scale.setScalar(1);
+        this.orbChildDummy.updateMatrix();
+        this.orbWorkMat.multiplyMatrices(this.orbDummy.matrix, this.orbChildDummy.matrix);
+        this.orbRingInst.setMatrixAt(i, this.orbWorkMat);
+
+        this.orbChildDummy.rotation.set(-Math.PI * 0.28, 0.6, 0);
+        this.orbChildDummy.updateMatrix();
+        this.orbWorkMat.multiplyMatrices(this.orbDummy.matrix, this.orbChildDummy.matrix);
+        this.orbInnerRingInst.setMatrixAt(i, this.orbWorkMat);
+        dirty = true;
+      }
+      if (dirty) {
+        this.orbCoreInst.instanceMatrix.needsUpdate = true;
+        this.orbRingInst.instanceMatrix.needsUpdate = true;
+        this.orbInnerRingInst.instanceMatrix.needsUpdate = true;
+      }
+      return { newlyCollected, collectedCount };
+    }
 
     for (let i = 0; i < this.orbs.length; i++) {
       const orb = this.orbs[i];
@@ -1760,6 +1940,7 @@ export class ForestLandmarks {
   }
 
   public dispose(): void {
+    this.villageStructures.dispose();
     this.bag.dispose();
   }
 }

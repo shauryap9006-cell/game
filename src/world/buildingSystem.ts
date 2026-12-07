@@ -1,11 +1,13 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SurvivalInventory } from '../core/inventory';
 import { BlueprintKind, StashedBuildingHud } from '../core/types';
 import { CylinderObstacle } from '../physics/controller';
+import { SpatialHash2D } from '../utils/spatialGrid';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import {
   BLUEPRINT_CATALOG,
   PlacedStructureRecord,
@@ -19,8 +21,11 @@ interface LoadedStructureInstance {
   record: PlacedStructureRecord;
   mount: THREE.Group;
   light: THREE.PointLight | null;
+  lightSpec: { y: number; baseIntensity: number; distance: number } | null;
   flameMesh: THREE.Mesh | null;
 }
+
+const MAX_BUILDING_POINT_LIGHTS = 4;
 
 const STRUCTURE_ASSET_PATHS: Record<string, string> = {
   cottage_1: '/models/structures/cottage_s1.glb',
@@ -46,6 +51,8 @@ export class BuildingWorldManager {
 
   private readonly bag = new DisposableBag();
   private readonly templates = new Map<string, THREE.Object3D>();
+  private readonly pendingLoads = new Map<string, Promise<void>>();
+  private disposed = false;
   private readonly ghostGroup = new THREE.Group();
   private readonly ghostValidMat: THREE.MeshBasicMaterial;
   private readonly ghostInvalidMat: THREE.MeshBasicMaterial;
@@ -63,8 +70,10 @@ export class BuildingWorldManager {
   public ghostLastYaw = 0;
   private ghostSnappedOwner?: string;
   private nextBuildingId = 1;
+  private readonly placedRecordsCache: PlacedStructureRecord[] = [];
   private readonly shared: SharedPainterlyUniforms;
   private readonly brushes: BrushTextureSet;
+  private readonly pooledLights: THREE.PointLight[] = [];
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
     this.shared = shared;
@@ -94,6 +103,14 @@ export class BuildingWorldManager {
 
     this.ghostGroup.visible = false;
     this.group.add(this.ghostGroup);
+    if (PERF_FLAGS.opt_dirty_uploads_anim_warmup) {
+      for (let i = 0; i < MAX_BUILDING_POINT_LIGHTS; i++) {
+        const pl = new THREE.PointLight(0xffbe5c, 0, 14, 1.6);
+        pl.position.set(0, -500, 0);
+        this.pooledLights.push(pl);
+        this.group.add(pl);
+      }
+    }
     scene.add(this.group);
 
     if (typeof window !== 'undefined') {
@@ -101,31 +118,74 @@ export class BuildingWorldManager {
     }
   }
 
-  private async preloadAssets(): Promise<void> {
-    const loader = createConfiguredGltfLoader();
-    const entries = Object.entries(STRUCTURE_ASSET_PATHS);
-    await Promise.all(
-      entries.map(async ([key, url]) => {
-        try {
-          const gltf = await loader.loadAsync(url);
-          const root = gltf.scene;
-          const kind = key.split('_')[0] as BlueprintKind;
-          const def = BLUEPRINT_CATALOG[kind];
-          const box = new THREE.Box3().setFromObject(root);
-          const size = box.getSize(new THREE.Vector3());
-          const center = box.getCenter(new THREE.Vector3());
-          const scale = def.targetSize / Math.max(0.001, size[def.sizeAxis]);
-          const holder = new THREE.Group();
-          holder.scale.setScalar(scale);
-          holder.position.set(-center.x * scale, -box.min.y * scale - 0.08, -center.z * scale);
-          holder.add(root);
-          tuneStructureMaterials(holder, this.shared, this.brushes, this.bag, []);
-          this.templates.set(key, holder);
-        } catch (err) {
-          console.warn(`Failed loading building ${key}:`, err);
+  private loadTemplateKey(loader: ReturnType<typeof createConfiguredGltfLoader>, key: string, url: string): Promise<void> {
+    if (this.templates.has(key)) return Promise.resolve();
+    const existing = this.pendingLoads.get(key);
+    if (existing) return existing;
+
+    const p = (PERF_FLAGS.opt_ktx2_asset_cache ? loadSharedGltf(url, loader) : loader.loadAsync(url))
+      .then((gltf) => {
+        if (this.disposed) return;
+        const root = gltf.scene;
+        const [kindStr, stageStr] = key.split('_');
+        const kind = kindStr as BlueprintKind;
+        const stage = Number(stageStr);
+        const def = BLUEPRINT_CATALOG[kind];
+        const box = new THREE.Box3().setFromObject(root);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const scale = def.targetSize / Math.max(0.001, size[def.sizeAxis]);
+        const holder = new THREE.Group();
+        holder.scale.setScalar(scale);
+        holder.position.set(-center.x * scale, -box.min.y * scale - 0.08, -center.z * scale);
+        holder.add(root);
+        tuneStructureMaterials(holder, this.shared, this.brushes, this.bag, []);
+        this.templates.set(key, holder);
+
+        // If any placed structure was upgraded to this stage before the lazy GLB finished, upgrade its visual immediately.
+        for (const entry of this.placed) {
+          if (entry.record.kind === kind && entry.record.stage === stage) {
+            for (let i = entry.mount.children.length - 1; i >= 0; i--) {
+              const ch = entry.mount.children[i];
+              if (ch !== entry.light) entry.mount.remove(ch);
+            }
+            const nextVis = this.createVisualForStage(kind, stage);
+            entry.mount.add(nextVis.visual);
+            entry.flameMesh = nextVis.flameMesh;
+          }
+        }
+        if (this.ghostGroup.visible && this.ghostCurrentKind === kind) {
+          this.ghostCurrentKind = null;
         }
       })
+      .catch((err) => {
+        console.warn(`Failed loading building ${key}:`, err);
+      })
+      .finally(() => {
+        this.pendingLoads.delete(key);
+      });
+    this.pendingLoads.set(key, p);
+    return p;
+  }
+
+  private async preloadAssets(): Promise<void> {
+    const loader = createConfiguredGltfLoader();
+    const entries = Object.entries(STRUCTURE_ASSET_PATHS).filter(([key]) =>
+      !PERF_FLAGS.opt_ktx2_asset_cache || key.endsWith('_1')
     );
+    await Promise.all(entries.map(([key, url]) => this.loadTemplateKey(loader, key, url)));
+  }
+
+  private preloadKindUpgrades(kind: BlueprintKind): void {
+    if (!PERF_FLAGS.opt_ktx2_asset_cache) return;
+    const loader = createConfiguredGltfLoader();
+    for (const s of [2, 3]) {
+      const key = `${kind}_${s}`;
+      const url = STRUCTURE_ASSET_PATHS[key];
+      if (url && !this.templates.has(key)) {
+        void this.loadTemplateKey(loader, key, url);
+      }
+    }
   }
 
   private createVisualForStage(kind: BlueprintKind, stage: number): { visual: THREE.Object3D; flameMesh: THREE.Mesh | null } {
@@ -178,12 +238,23 @@ export class BuildingWorldManager {
     return { visual: fallback, flameMesh: null };
   }
 
+  public getPlacedRecords(): readonly PlacedStructureRecord[] {
+    if (this.placedRecordsCache.length !== this.placed.length) {
+      this.placedRecordsCache.length = 0;
+      for (let i = 0; i < this.placed.length; i++) {
+        this.placedRecordsCache.push(this.placed[i].record);
+      }
+    }
+    return this.placedRecordsCache;
+  }
+
   public updateGhostPreview(
     active: boolean,
     kind: BlueprintKind,
     heroPos: THREE.Vector3,
     heroYaw: number,
-    obstacles: readonly CylinderObstacle[]
+    obstacles: readonly CylinderObstacle[],
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): void {
     this.ghostGroup.visible = active;
     if (!active) return;
@@ -192,6 +263,9 @@ export class BuildingWorldManager {
       this.ghostGroup.clear();
       this.ghostCurrentKind = kind;
       const previewStage = BLUEPRINT_CATALOG[kind].maxStage === 1 ? 1 : 2;
+      if (previewStage > 1) {
+        this.preloadKindUpgrades(kind);
+      }
       const built = this.createVisualForStage(kind, previewStage);
       built.visual.traverse((o) => {
         const m = o as THREE.Mesh;
@@ -210,8 +284,8 @@ export class BuildingWorldManager {
     const rawZ = heroPos.z - Math.cos(heroYaw) * dist;
     const rawYaw = heroYaw + Math.PI + this.ghostYawOffset;
 
-    const existingRecords = this.placed.map((p) => p.record);
-    const check = validateBuildingPlacement(kind, rawX, rawZ, rawYaw, existingRecords, obstacles);
+    const existingRecords = this.getPlacedRecords();
+    const check = validateBuildingPlacement(kind, rawX, rawZ, rawYaw, existingRecords, obstacles, obstacleGrid);
 
     this.ghostLastValid = check.valid;
     this.ghostLastReason = check.reason;
@@ -234,7 +308,8 @@ export class BuildingWorldManager {
   public placeActiveGhost(
     kind: BlueprintKind,
     inventory: SurvivalInventory,
-    obstacles: CylinderObstacle[]
+    obstacles: CylinderObstacle[],
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): { ok: boolean; message: string } {
     if (!this.ghostLastValid) {
       return { ok: false, message: this.ghostLastReason ?? 'Cannot place here.' };
@@ -273,21 +348,33 @@ export class BuildingWorldManager {
     mount.position.set(record.x, record.y, record.z);
     mount.rotation.y = record.yaw;
     const built = this.createVisualForStage(kind, initialStage);
+    this.preloadKindUpgrades(kind);
     mount.add(built.visual);
 
     let light: THREE.PointLight | null = null;
+    let lightSpec: LoadedStructureInstance['lightSpec'] = null;
     if (sanctuaryRadius > 0 || kind === 'campfire' || kind === 'lantern') {
-      light = new THREE.PointLight(0xffbe5c, initialStage >= 1 ? 2.4 : 0.8, Math.max(8, sanctuaryRadius * 1.4), 1.6);
-      light.position.set(0, kind === 'lantern' ? 2.4 : 1.8, 0);
-      mount.add(light);
+      const ly = kind === 'lantern' ? 2.4 : 1.8;
+      const baseIntensity = initialStage >= 1 ? 2.4 : 0.8;
+      const distance = Math.max(8, sanctuaryRadius * 1.4);
+      if (PERF_FLAGS.opt_dirty_uploads_anim_warmup) {
+        lightSpec = { y: ly, baseIntensity, distance };
+      } else {
+        light = new THREE.PointLight(0xffbe5c, baseIntensity, distance, 1.6);
+        light.position.set(0, ly, 0);
+        mount.add(light);
+      }
     }
     if (kind === 'campfire') {
       this.campfirePositions.push(new THREE.Vector3(record.x, record.y + 0.35, record.z));
     }
 
     this.group.add(mount);
-    this.placed.push({ record, mount, light, flameMesh: built.flameMesh });
-    obstacles.push({ x: record.x, z: record.z, radius: record.colliderRadius });
+    this.placed.push({ record, mount, light, lightSpec, flameMesh: built.flameMesh });
+    this.placedRecordsCache.push(record);
+    const addedObs = { x: record.x, z: record.z, radius: record.colliderRadius };
+    obstacles.push(addedObs);
+    obstacleGrid?.insert(addedObs);
 
     return {
       ok: true,
@@ -348,6 +435,10 @@ export class BuildingWorldManager {
       if (entry.light) {
         entry.light.intensity = 1.6 + nextStage * 0.9;
         entry.light.distance = Math.max(10, target.sanctuaryRadius * 1.45);
+      }
+      if (entry.lightSpec) {
+        entry.lightSpec.baseIntensity = 1.6 + nextStage * 0.9;
+        entry.lightSpec.distance = Math.max(10, target.sanctuaryRadius * 1.45);
       }
       if (target.stage === target.maxStage && target.kind === 'cottage') {
         this.campfirePositions.push(new THREE.Vector3(target.x, target.y + 3.5, target.z));
@@ -444,7 +535,36 @@ export class BuildingWorldManager {
     return null;
   }
 
-  public updateNightLighting(time: number, nightFactor: number): void {
+  public updateNightLighting(time: number, nightFactor: number, heroPos?: THREE.Vector3): void {
+    if (PERF_FLAGS.opt_dirty_uploads_anim_warmup && this.pooledLights.length > 0) {
+      const refX = heroPos?.x ?? 0;
+      const refZ = heroPos?.z ?? 0;
+      const candidates: Array<{ idx: number; dSq: number; p: LoadedStructureInstance }> = [];
+      for (let i = 0; i < this.placed.length; i++) {
+        const p = this.placed[i];
+        if (p.lightSpec) {
+          const dx = p.record.x - refX;
+          const dz = p.record.z - refZ;
+          candidates.push({ idx: i, dSq: dx * dx + dz * dz, p });
+        }
+      }
+      candidates.sort((a, b) => a.dSq - b.dSq);
+      for (let slot = 0; slot < this.pooledLights.length; slot++) {
+        const pl = this.pooledLights[slot];
+        if (slot < candidates.length && candidates[slot].dSq < 65 * 65) {
+          const c = candidates[slot];
+          const spec = c.p.lightSpec!;
+          const flicker = 0.92 + Math.sin(time * 8.4 + c.idx) * 0.08;
+          pl.position.set(c.p.record.x, c.p.record.y + spec.y, c.p.record.z);
+          pl.distance = spec.distance;
+          pl.intensity = (0.8 + nightFactor * 2.8) * flicker;
+        } else {
+          pl.intensity = 0;
+        }
+      }
+      return;
+    }
+
     for (let i = 0; i < this.placed.length; i++) {
       const p = this.placed[i];
       if (p.light) {
@@ -462,6 +582,8 @@ export class BuildingWorldManager {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.pendingLoads.clear();
     this.bag.dispose();
   }
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { BlueprintKind, HERO_OPTIONS, HeroId, HotbarSlotId, HudSnapshot } from '../core/types';
 import { BLUEPRINT_CATALOG, BLUEPRINT_ORDER } from '../world/buildingCatalog';
 
@@ -40,7 +41,7 @@ function getCardinalDirection(deg: number): string {
   return CARDINALS[idx]?.label ?? 'N';
 }
 
-export function GameHud({
+export const GameHud = React.memo(function GameHud({
   hud,
   heroId,
   muted,
@@ -184,14 +185,14 @@ export function GameHud({
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-[#101625]">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-[#d93d54] to-[#ff7685] transition-all duration-150"
-                style={{ width: `${hpPct}%` }}
+                className={`h-full rounded-full bg-gradient-to-r from-[#d93d54] to-[#ff7685] ${PERF_FLAGS.opt_governor_ui_audio ? 'w-full origin-left transition-transform duration-150' : 'transition-all duration-150'}`}
+                style={PERF_FLAGS.opt_governor_ui_audio ? { transform: `scaleX(${hpPct / 100})` } : { width: `${hpPct}%` }}
               />
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#101625]">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-[#45b89a] to-[#7ef7e8] transition-all duration-100"
-                style={{ width: `${stamPct}%` }}
+                className={`h-full rounded-full bg-gradient-to-r from-[#45b89a] to-[#7ef7e8] ${PERF_FLAGS.opt_governor_ui_audio ? 'w-full origin-left transition-transform duration-100' : 'transition-all duration-100'}`}
+                style={PERF_FLAGS.opt_governor_ui_audio ? { transform: `scaleX(${stamPct / 100})` } : { width: `${stamPct}%` }}
               />
             </div>
           </div>
@@ -547,4 +548,4 @@ export function GameHud({
       )}
     </div>
   );
-}
+});

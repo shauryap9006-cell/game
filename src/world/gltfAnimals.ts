@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { loadSharedGltf } from '../utils/gltfLoader';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { DisposableBag } from './sharedMesh';
 
 export type GltfLocomotionState = 'idle' | 'walk' | 'run';
@@ -26,11 +28,21 @@ function tuneLoadedObject(root: THREE.Object3D, bag: DisposableBag): void {
     if (!mesh.isMesh) return;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
-    if (mesh.geometry) bag.add(mesh.geometry);
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      mesh.geometry?.computeBoundingSphere();
+      if (mesh.geometry?.boundingSphere) {
+        mesh.geometry.boundingSphere.radius *= 1.45;
+      }
+      mesh.frustumCulled = true;
+    } else {
+      mesh.frustumCulled = false;
+    }
+    if (mesh.geometry && !mesh.geometry.userData?.sharedCached) bag.add(mesh.geometry);
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const mat of mats) {
-      if (!mat) continue;
+    const clonedMats: THREE.Material[] = [];
+    for (const orig of mats) {
+      if (!orig) continue;
+      const mat = orig.clone();
       bag.add(mat);
       if (mat instanceof THREE.MeshStandardMaterial) {
         if (!mat.vertexColors) {
@@ -41,6 +53,12 @@ function tuneLoadedObject(root: THREE.Object3D, bag: DisposableBag): void {
         mat.envMapIntensity = 0.75;
         mat.needsUpdate = true;
       }
+      clonedMats.push(mat);
+    }
+    if (Array.isArray(mesh.material)) {
+      mesh.material = clonedMats;
+    } else if (clonedMats[0]) {
+      mesh.material = clonedMats[0];
     }
   });
 }
@@ -63,7 +81,7 @@ export async function loadNormalizedGltfTemplate(
   bag: DisposableBag,
   poseClipNames: string[] = ['Idle', 'Idle_2', 'Survey']
 ): Promise<NormalizedGltfTemplate> {
-  const gltf = await loader.loadAsync(url);
+  const gltf = PERF_FLAGS.opt_ktx2_asset_cache ? await loadSharedGltf(url, loader) : await loader.loadAsync(url);
   const root = gltf.scene;
   tuneLoadedObject(root, bag);
 

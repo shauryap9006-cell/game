@@ -12,7 +12,12 @@ varying vec3 vWorldDir;
 void main() {
   vec4 worldPos = modelMatrix * vec4(position, 1.0);
   vWorldDir = normalize(position);
-  gl_Position = projectionMatrix * viewMatrix * worldPos;
+  #ifdef USE_EARLY_Z_SKY
+    vec4 clipPos = projectionMatrix * viewMatrix * worldPos;
+    gl_Position = clipPos.xyww;
+  #else
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  #endif
 }
 `;
 

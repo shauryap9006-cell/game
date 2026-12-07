@@ -1,6 +1,7 @@
 import * as CANNON from 'cannon-es';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createInkOutlineMaterial, createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
@@ -429,10 +430,13 @@ export class ForestPhysicsWorld {
 
     this.world.step(dt);
 
-    // Enforce smooth terrain ground surface + slope sliding on every pushable prop
+    // Enforce smooth terrain ground surface + slope sliding on every active pushable prop
     for (let i = 0; i < this.props.length; i++) {
       const pr = this.props[i];
       const b = pr.body;
+      if (PERF_FLAGS.opt_height_spatial_worker && b.sleepState === CANNON.Body.SLEEPING) {
+        continue;
+      }
       this.resolveTerrainContact(b, pr.radius, dt);
 
       pr.mesh.position.set(b.position.x, b.position.y, b.position.z);

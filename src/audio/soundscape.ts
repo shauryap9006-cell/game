@@ -1,3 +1,4 @@
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SurfaceType } from '../core/types';
 import { LAKE_CENTER_X, LAKE_CENTER_Z, getStreamCenterX } from '../utils/noise';
 import { clamp } from '../utils/random';
@@ -26,6 +27,21 @@ export class ForestSoundscape {
   private cricketTimer = 1.2;
   private padTimer = 0.6;
   private padIndex = 0;
+  private paramAccum = 0;
+  private lastWindMod = -1;
+  private lastWaterMod = -1;
+
+  private cleanupAfterEnd(src: AudioScheduledSourceNode, ...nodes: AudioNode[]): void {
+    if (!PERF_FLAGS.opt_governor_ui_audio) return;
+    src.onended = () => {
+      try {
+        src.disconnect();
+        for (const n of nodes) n.disconnect();
+      } catch {
+        // Ignore already disconnected audio nodes
+      }
+    };
+  }
 
   public unlock(): void {
     if (this.initialized) {
@@ -132,26 +148,39 @@ export class ForestSoundscape {
       return;
     }
     const now = this.ctx.currentTime;
-
-    // 1. Modulate wind filter cutoff & gain with live global wind
-    if (this.windFilter && this.windGain) {
-      this.windFilter.frequency.setTargetAtTime(240 + windStrength * 290, now, 0.25);
-      this.windGain.gain.setTargetAtTime(clamp(0.08 + windStrength * 0.14, 0.05, 0.34), now, 0.25);
+    const useGate = PERF_FLAGS.opt_governor_ui_audio;
+    if (useGate) {
+      this.paramAccum += dt;
     }
+    const updateAudioParams = !useGate || this.paramAccum >= 0.1;
+    if (updateAudioParams) {
+      this.paramAccum = 0;
+      // 1. Modulate wind filter cutoff & gain with live global wind
+      if (this.windFilter && this.windGain) {
+        if (!useGate || Math.abs(windStrength - this.lastWindMod) > 0.015) {
+          this.lastWindMod = windStrength;
+          this.windFilter.frequency.setTargetAtTime(240 + windStrength * 290, now, 0.25);
+          this.windGain.gain.setTargetAtTime(clamp(0.08 + windStrength * 0.14, 0.05, 0.34), now, 0.25);
+        }
+      }
 
-    // 2. Attenuate stream, waterfall & Mirror Lake water ambience by proximity
-    if (this.waterGain && this.waterFilter) {
-      const streamX = getStreamCenterX(heroZ);
-      const dStream = Math.abs(heroX - streamX);
-      const dFalls = Math.hypot(heroX - 48, heroZ - -24);
-      const dLake = Math.hypot(heroX - LAKE_CENTER_X, heroZ - LAKE_CENTER_Z);
-      const proximity = Math.max(
-        clamp(1 - dStream / 32, 0, 1) * 0.65,
-        clamp(1 - dFalls / 42, 0, 1) * 1.0,
-        clamp(1 - (dLake - 22) / 48, 0, 1) * 0.52
-      );
-      this.waterGain.gain.setTargetAtTime(proximity * 0.32, now, 0.2);
-      this.waterFilter.frequency.setTargetAtTime(700 + proximity * 650, now, 0.2);
+      // 2. Attenuate stream, waterfall & Mirror Lake water ambience by proximity
+      if (this.waterGain && this.waterFilter) {
+        const streamX = getStreamCenterX(heroZ);
+        const dStream = Math.abs(heroX - streamX);
+        const dFalls = Math.hypot(heroX - 48, heroZ - -24);
+        const dLake = Math.hypot(heroX - LAKE_CENTER_X, heroZ - LAKE_CENTER_Z);
+        const proximity = Math.max(
+          clamp(1 - dStream / 32, 0, 1) * 0.65,
+          clamp(1 - dFalls / 42, 0, 1) * 1.0,
+          clamp(1 - (dLake - 22) / 48, 0, 1) * 0.52
+        );
+        if (!useGate || Math.abs(proximity - this.lastWaterMod) > 0.015) {
+          this.lastWaterMod = proximity;
+          this.waterGain.gain.setTargetAtTime(proximity * 0.32, now, 0.2);
+          this.waterFilter.frequency.setTargetAtTime(700 + proximity * 650, now, 0.2);
+        }
+      }
     }
 
     // 3. Daytime songbirds
@@ -229,6 +258,7 @@ export class ForestSoundscape {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.masterGain);
+    this.cleanupAfterEnd(src, filter, gain);
     src.start(now, Math.random() * 1.8, dur + 0.02);
   }
 
@@ -248,6 +278,7 @@ export class ForestSoundscape {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.masterGain);
+    this.cleanupAfterEnd(src, filter, gain);
     src.start(now, Math.random(), 0.26);
   }
 
@@ -267,6 +298,7 @@ export class ForestSoundscape {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.masterGain);
+    this.cleanupAfterEnd(src, filter, gain);
     src.start(now, Math.random(), 0.75);
   }
 
@@ -286,6 +318,7 @@ export class ForestSoundscape {
       g.gain.exponentialRampToValueAtTime(0.0008, t + 0.95);
       osc.connect(g);
       g.connect(this.masterGain);
+      this.cleanupAfterEnd(osc, g);
       osc.start(t);
       osc.stop(t + 1.0);
     });
@@ -304,6 +337,7 @@ export class ForestSoundscape {
     g.gain.exponentialRampToValueAtTime(0.0005, now + dur);
     osc.connect(g);
     g.connect(this.masterGain);
+    this.cleanupAfterEnd(osc, g);
     osc.start(now);
     osc.stop(now + dur + 0.02);
   }
@@ -344,6 +378,7 @@ export class ForestSoundscape {
       g.gain.exponentialRampToValueAtTime(0.0008, t + 1.5);
       osc.connect(g);
       g.connect(this.masterGain);
+      this.cleanupAfterEnd(osc, g);
       osc.start(t);
       osc.stop(t + 1.6);
     });
@@ -368,6 +403,7 @@ export class ForestSoundscape {
       g.gain.exponentialRampToValueAtTime(0.0005, t + 0.095);
       osc.connect(g);
       g.connect(this.masterGain);
+      this.cleanupAfterEnd(osc, g);
       osc.start(t);
       osc.stop(t + 0.11);
     }
@@ -388,6 +424,7 @@ export class ForestSoundscape {
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.042);
       osc.connect(g);
       g.connect(this.masterGain);
+      this.cleanupAfterEnd(osc, g);
       osc.start(t);
       osc.stop(t + 0.045);
     }
@@ -418,12 +455,20 @@ export class ForestSoundscape {
       osc.connect(filter);
       filter.connect(g);
       g.connect(this.masterGain);
+      this.cleanupAfterEnd(osc, filter, g);
       osc.start(now);
       osc.stop(now + 6.6);
     }
   }
 
   public dispose(): void {
+    this.initialized = false;
+    this.masterGain = null;
+    this.windFilter = null;
+    this.windGain = null;
+    this.waterFilter = null;
+    this.waterGain = null;
+    this.noiseBuffer = null;
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;

@@ -7,6 +7,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { PainterlyPostShader, SoftwarePainterlyShader } from '../shaders/painterlyPost.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
+import { PERF_FLAGS } from './perfFlags';
 import { QualityPreset } from './types';
 
 function createDepthRenderTarget(width: number, height: number): THREE.WebGLRenderTarget {
@@ -63,6 +64,12 @@ export class PainterlyPostPipeline {
     this.composer.addPass(renderPass);
 
     this.painterlyPass = new ShaderPass(isSoftwareGl ? SoftwarePainterlyShader : PainterlyPostShader);
+    if (!isSoftwareGl && PERF_FLAGS.opt_framegraph_post) {
+      this.painterlyPass.material.defines = {
+        ...this.painterlyPass.material.defines,
+        USE_OPTIMIZED_KUWAHARA: '',
+      };
+    }
     this.painterlyPass.uniforms.uPaperMap.value = brushes.paperGrainMap;
     this.painterlyPass.uniforms.uImpastoMap.value = brushes.impastoMap;
     this.painterlyPass.uniforms.uResolution.value = new THREE.Vector2(width, height);
@@ -84,6 +91,21 @@ export class PainterlyPostPipeline {
     }
 
     this.smaaPass = new SMAAPass();
+    if (PERF_FLAGS.opt_framegraph_post) {
+      const internalSmaa = this.smaaPass as unknown as {
+        _edgesRT?: THREE.WebGLRenderTarget;
+        _weightsRT?: THREE.WebGLRenderTarget;
+      };
+      if (internalSmaa._edgesRT) {
+        internalSmaa._edgesRT.texture.type = THREE.UnsignedByteType;
+        internalSmaa._edgesRT.dispose();
+      }
+      if (internalSmaa._weightsRT) {
+        internalSmaa._weightsRT.texture.type = THREE.UnsignedByteType;
+        internalSmaa._weightsRT.dispose();
+      }
+      this.smaaPass.setSize(Math.max(1, width), Math.max(1, height));
+    }
     this.composer.addPass(this.smaaPass);
 
     const outputPass = new OutputPass();

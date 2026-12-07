@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { TreeCollider, TreeSpecies } from '../core/types';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
@@ -1544,6 +1545,15 @@ export class ForestTrees {
   private readonly bag = new DisposableBag();
   private readonly foliageMat: THREE.ShaderMaterial;
   private readonly handles = new Map<number, TreeInstanceHandle>();
+  private readonly canopyLodSectors: Array<{
+    mesh: THREE.InstancedMesh;
+    cx: number;
+    cz: number;
+    radius: number;
+    geoHigh: THREE.BufferGeometry;
+    geoLow: THREE.BufferGeometry;
+    isLow: boolean;
+  }> = [];
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
     const rng = new SeededRandom(55123);
@@ -1958,7 +1968,7 @@ export class ForestTrees {
 
       if (qLeafTotal === 0) continue;
 
-      const cardGeo = this.bag.add(createCanopyCardGeometry());
+      const cardGeo = this.bag.add(createCanopyCardGeometry(false));
       const canopyNormals = new Float32Array(qLeafTotal * 3);
       const leafDepths = new Float32Array(qLeafTotal);
       const phases = new Float32Array(qLeafTotal);
@@ -2018,6 +2028,22 @@ export class ForestTrees {
       leafInst.matrixAutoUpdate = false;
       leafInst.updateMatrix();
       this.group.add(leafInst);
+
+      if (PERF_FLAGS.opt_meshopt_foliage_lods && leafInst.boundingSphere) {
+        const lowGeo = this.bag.add(createCanopyCardGeometry(true));
+        lowGeo.setAttribute('aCanopyNormal', cardGeo.attributes.aCanopyNormal);
+        lowGeo.setAttribute('aLeafDepth', cardGeo.attributes.aLeafDepth);
+        lowGeo.setAttribute('aPhase', cardGeo.attributes.aPhase);
+        this.canopyLodSectors.push({
+          mesh: leafInst,
+          cx: leafInst.boundingSphere.center.x,
+          cz: leafInst.boundingSphere.center.z,
+          radius: leafInst.boundingSphere.radius,
+          geoHigh: cardGeo,
+          geoLow: lowGeo,
+          isLow: false,
+        });
+      }
     }
 
     this.buildDistantImpostorRing(rng);
@@ -2142,6 +2168,21 @@ export class ForestTrees {
         h.leafInst.setMatrixAt(h.leafStart + i, h.savedLeafMat4s[i]);
       }
       h.leafInst.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  public updateLOD(cameraPos: THREE.Vector3): void {
+    const lodMinEdgeDist = 140;
+    for (let i = 0; i < this.canopyLodSectors.length; i++) {
+      const s = this.canopyLodSectors[i];
+      const dx = s.cx - cameraPos.x;
+      const dz = s.cz - cameraPos.z;
+      const edgeDist = Math.hypot(dx, dz) - s.radius;
+      const useLow = edgeDist > lodMinEdgeDist;
+      if (useLow !== s.isLow) {
+        s.isLow = useLow;
+        s.mesh.geometry = useLow ? s.geoLow : s.geoHigh;
+      }
     }
   }
 

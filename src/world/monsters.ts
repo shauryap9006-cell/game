@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { CylinderObstacle } from '../physics/controller';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import { PLAYABLE_RADIUS, WATER_LEVEL, getWalkableHeight, sampleTerrain } from '../utils/noise';
 import { damp, wrapAngle } from '../utils/random';
+import { SpatialHash2D } from '../utils/spatialGrid';
+
+const _nearMonsterObstacles: CylinderObstacle[] = [];
 import { MonsterSpecies, PurifiedSanctuary } from './missions';
 import { VILLAGE_WELL_SANCTUARY } from './buildingSystem';
 import { PlacedStructureRecord } from './buildingCatalog';
@@ -149,6 +153,7 @@ export interface ActiveMonster {
   isDying: boolean;
   deathTimer: number;
   missionId: string | null;
+  animAccum?: number;
 }
 
 interface ProjectileBolt {
@@ -192,6 +197,7 @@ export class MonsterManager {
   private readonly bolts: ProjectileBolt[] = [];
 
   private readonly bag = new DisposableBag();
+  private animTick = 0;
   private readonly templates = new Map<MonsterSpecies, MonsterTemplate>();
   private readonly weaponTemplates = new Map<string, THREE.Object3D>();
   private readonly heroBoltGeo: THREE.BufferGeometry;
@@ -222,7 +228,9 @@ export class MonsterManager {
     await Promise.all(
       weaponUrls.map(async (url) => {
         try {
-          const gltf = await loader.loadAsync(url);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(url, loader)
+            : await loader.loadAsync(url);
           const box = new THREE.Box3().setFromObject(gltf.scene);
           const size = box.getSize(new THREE.Vector3());
           const center = box.getCenter(new THREE.Vector3());
@@ -245,7 +253,9 @@ export class MonsterManager {
       speciesList.map(async (sp) => {
         try {
           const cfg = MONSTER_CONFIGS[sp];
-          const gltf = await loader.loadAsync(cfg.url);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(cfg.url, loader)
+            : await loader.loadAsync(cfg.url);
           const root = gltf.scene;
           const tmpMixer = new THREE.AnimationMixer(root);
           const pose = findClip(gltf.animations, ['Idle', 'Idle_Combat', 'Spider_Idle', 'Wasp_Flying']) ?? gltf.animations[0];
@@ -282,7 +292,15 @@ export class MonsterManager {
       if (!m.isMesh) return;
       m.castShadow = true;
       m.receiveShadow = true;
-      m.frustumCulled = false;
+      if (PERF_FLAGS.opt_draw_batching_culling) {
+        m.geometry?.computeBoundingSphere();
+        if (m.geometry?.boundingSphere) {
+          m.geometry.boundingSphere.radius *= 1.45;
+        }
+        m.frustumCulled = true;
+      } else {
+        m.frustumCulled = false;
+      }
       meshes.push(m);
       const origMats = Array.isArray(m.material) ? m.material : [m.material];
       const cloned: THREE.Material[] = [];
@@ -401,6 +419,7 @@ export class MonsterManager {
     // Clear any leftover mobs for the same mission before re-spawning
     for (let i = this.active.length - 1; i >= 0; i--) {
       if (this.active[i].missionId === missionId) {
+        this.releaseMonsterResources(this.active[i]);
         this.group.remove(this.active[i].mount);
         this.active.splice(i, 1);
       }
@@ -534,8 +553,23 @@ export class MonsterManager {
     return { blocked: false, pushX: 0, pushZ: 0 };
   }
 
+  private releaseMonsterResources(m: ActiveMonster): void {
+    if (!PERF_FLAGS.opt_dirty_uploads_anim_warmup) return;
+    m.mixer.stopAllAction();
+    m.mixer.uncacheRoot(m.mixer.getRoot());
+    for (let k = 0; k < m.meshes.length; k++) {
+      const raw = m.meshes[k].material;
+      if (Array.isArray(raw)) {
+        for (const mt of raw) mt.dispose();
+      } else if (raw) {
+        raw.dispose();
+      }
+    }
+  }
+
   public clearAllOnRespawn(): void {
     for (let i = this.active.length - 1; i >= 0; i--) {
+      this.releaseMonsterResources(this.active[i]);
       this.group.remove(this.active[i].mount);
       this.active.splice(i, 1);
     }
@@ -558,7 +592,8 @@ export class MonsterManager {
       onDropLoot: (kind: DropVisualKind, amount: number, x: number, y: number, z: number) => void;
       onMissionKill: (missionId: string) => void;
       onMonsterAttackSound: (ranged: boolean) => void;
-    }
+    },
+    obstacleGrid?: SpatialHash2D<CylinderObstacle>
   ): void {
     const nightActive = isNightSpawnWindow(timeOfDay);
     const dawnBurn = isDawnBurnWindow(timeOfDay);
@@ -641,10 +676,25 @@ export class MonsterManager {
     }
 
     // 3. Step All Active Monsters
+    const useDirtyAnim = PERF_FLAGS.opt_dirty_uploads_anim_warmup;
+    this.animTick++;
+    const animTick = this.animTick;
     for (let i = this.active.length - 1; i >= 0; i--) {
       const m = this.active[i];
       const cfg = MONSTER_CONFIGS[m.species];
-      m.mixer.update(dt);
+      const mDx = m.x - heroPos.x;
+      const mDz = m.z - heroPos.z;
+      const mDistSq = mDx * mDx + mDz * mDz;
+      if (useDirtyAnim && mDistSq > 35 * 35) {
+        m.animAccum = (m.animAccum ?? 0) + dt;
+        if (((i + animTick) & 1) === 0) {
+          m.mixer.update(m.animAccum);
+          m.animAccum = 0;
+        }
+      } else {
+        m.animAccum = 0;
+        m.mixer.update(dt);
+      }
 
       // Visual flash update (white when damaged, crimson glow when telegraphing attack)
       if (m.hitFlashTimer > 0) {
@@ -664,6 +714,7 @@ export class MonsterManager {
         m.kvz *= 0.85;
         m.mount.position.set(m.x, getWalkableHeight(m.x, m.z) + cfg.flyHeight, m.z);
         if (m.deathTimer <= 0) {
+          this.releaseMonsterResources(m);
           this.group.remove(m.mount);
           this.active.splice(i, 1);
           this.vfx.spawnMagicBurst(m.x, m.y + 0.7, m.z, 0xd8c9ff, 12, 3.0);
@@ -756,8 +807,12 @@ export class MonsterManager {
 
         // Avoid stepping inside Sanctuary if hero stands right inside edge
         if (!this.isBlockedBySanctuary(nx, nz, buildings, purified).blocked) {
-          for (let k = 0; k < obstacles.length; k++) {
-            const ob = obstacles[k];
+          const nearObs =
+            PERF_FLAGS.opt_height_spatial_worker && obstacleGrid
+              ? obstacleGrid.queryRadius(nx, nz, 4.5, _nearMonsterObstacles)
+              : obstacles;
+          for (let k = 0; k < nearObs.length; k++) {
+            const ob = nearObs[k];
             const odx = nx - ob.x;
             const odz = nz - ob.z;
             const minD = ob.radius + 0.55;

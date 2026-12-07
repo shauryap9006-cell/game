@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { TreeCollider } from '../core/types';
 import { WindSystem } from '../core/wind';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
@@ -92,6 +93,9 @@ export class LivingParticlesSystem {
 
   private readonly rng = new SeededRandom(60606);
   private readonly disposables: Array<{ dispose: () => void }> = [];
+  private leafInitialized = false;
+  private leafMatrixInitDone: Uint8Array;
+  private dustParked: Uint8Array;
 
   constructor(
     scene: THREE.Scene,
@@ -99,6 +103,8 @@ export class LivingParticlesSystem {
     brushes: BrushTextureSet,
     trees: readonly TreeCollider[]
   ) {
+    this.leafMatrixInitDone = new Uint8Array(this.leafCount);
+    this.dustParked = new Uint8Array(48);
     // 1. Curved cupped painted leaf geometry using leaf silhouette alpha cutout (24 tris)
     const leafGeo = new THREE.PlaneGeometry(0.34, 0.22, 4, 3);
     const lPos = leafGeo.attributes.position as THREE.BufferAttribute;
@@ -428,91 +434,115 @@ export class LivingParticlesSystem {
     const heroSpeed = Math.hypot(heroVel.x, heroVel.z);
 
     // 1. Update physics-driven falling & ground-swirl leaves
-    for (let i = 0; i < this.leafCount; i++) {
-      const l = this.leaves[i];
+    const useDirty = PERF_FLAGS.opt_dirty_uploads_anim_warmup;
+    if (!useDirty || !this.leafInitialized || leafPhysicsEnabled) {
+      let minLeafDirty = this.leafCount;
+      let maxLeafDirty = -1;
+      for (let i = 0; i < this.leafCount; i++) {
+        const l = this.leaves[i];
+        let leafDirty = !useDirty || !this.leafInitialized || this.leafMatrixInitDone[i] === 0;
 
-      if (leafPhysicsEnabled) {
-        // Kick up settled or low leaves in a vortex burst when Lyra runs through them!
-        if (heroSpeed > 1.2) {
-          const dx = l.x - heroPos.x;
-          const dz = l.z - heroPos.z;
-          const dy = l.y - heroPos.y;
-          const d2 = dx * dx + dz * dz;
-          if (d2 < 6.25 && Math.abs(dy) < 2.2) {
-            const d = Math.max(0.25, Math.sqrt(d2));
-            const impulse = (1 - d / 2.5) * Math.min(heroSpeed, 10) * 0.72;
-            // Radial burst + tangential swirl + upward lift
-            l.vx += (dx / d) * impulse + (-dz / d) * impulse * 0.75 + heroVel.x * 0.25;
-            l.vz += (dz / d) * impulse + (dx / d) * impulse * 0.75 + heroVel.z * 0.25;
-            l.vy += 1.8 + impulse * 0.65;
-            l.vrx = this.rng.range(-7, 7);
-            l.vry = this.rng.range(-7, 7);
-            l.settled = false;
+        if (leafPhysicsEnabled) {
+          // Kick up settled or low leaves in a vortex burst when Lyra runs through them!
+          if (heroSpeed > 1.2) {
+            const dx = l.x - heroPos.x;
+            const dz = l.z - heroPos.z;
+            const dy = l.y - heroPos.y;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < 6.25 && Math.abs(dy) < 2.2) {
+              const d = Math.max(0.25, Math.sqrt(d2));
+              const impulse = (1 - d / 2.5) * Math.min(heroSpeed, 10) * 0.72;
+              l.vx += (dx / d) * impulse + (-dz / d) * impulse * 0.75 + heroVel.x * 0.25;
+              l.vz += (dz / d) * impulse + (dx / d) * impulse * 0.75 + heroVel.z * 0.25;
+              l.vy += 1.8 + impulse * 0.65;
+              l.vrx = this.rng.range(-7, 7);
+              l.vry = this.rng.range(-7, 7);
+              l.settled = false;
+            }
+          }
+
+          if (!l.settled) {
+            wind.sampleAt(l.x, l.y, l.z, _windSample);
+
+            const flutter = Math.sin(time * 3.8 + l.flutterPhase);
+            const sideFlutter = Math.cos(time * 2.9 + l.flutterPhase * 1.4);
+
+            l.vx += (_windSample.x * 0.42 + flutter * 1.25 - l.vx * 1.4) * dt;
+            l.vz += (_windSample.z * 0.42 + sideFlutter * 1.25 - l.vz * 1.4) * dt;
+            const targetSink = -0.78 + Math.sin(time * 4.5 + l.flutterPhase) * 0.35;
+            l.vy += (targetSink - l.vy) * 2.2 * dt;
+
+            l.x += l.vx * dt;
+            l.y += l.vy * dt;
+            l.z += l.vz * dt;
+
+            l.rx += (l.vrx + flutter * 1.8) * dt;
+            l.ry += l.vry * dt;
+            l.rz += (l.vrz + sideFlutter * 1.6) * dt;
+
+            const floorY = Math.max(getTerrainHeight(l.x, l.z), WATER_LEVEL) + 0.05;
+            if (l.y <= floorY) {
+              l.y = floorY;
+              l.vx = 0;
+              l.vy = 0;
+              l.vz = 0;
+              l.rx = -Math.PI * 0.5;
+              l.settled = true;
+            }
+            leafDirty = true;
+          } else {
+            const dxH = l.x - heroPos.x;
+            const dzH = l.z - heroPos.z;
+            if (dxH * dxH + dzH * dzH > 72 * 72 || (i % 7 === 0 && Math.sin(time * 0.3 + l.flutterPhase) > 0.996)) {
+              l.x = heroPos.x + this.rng.range(-38, 38);
+              l.z = heroPos.z + this.rng.range(-38, 38);
+              l.y = getTerrainHeight(l.x, l.z) + this.rng.range(9.0, 18.0);
+              l.vy = -0.5;
+              l.settled = false;
+              leafDirty = true;
+            }
           }
         }
 
-        if (!l.settled) {
-          wind.sampleAt(l.x, l.y, l.z, _windSample);
-
-          // Flutter & air resistance simulation
-          const flutter = Math.sin(time * 3.8 + l.flutterPhase);
-          const sideFlutter = Math.cos(time * 2.9 + l.flutterPhase * 1.4);
-
-          l.vx += (_windSample.x * 0.42 + flutter * 1.25 - l.vx * 1.4) * dt;
-          l.vz += (_windSample.z * 0.42 + sideFlutter * 1.25 - l.vz * 1.4) * dt;
-          // Gentle sinking terminal velocity with aerodynamic wobble
-          const targetSink = -0.78 + Math.sin(time * 4.5 + l.flutterPhase) * 0.35;
-          l.vy += (targetSink - l.vy) * 2.2 * dt;
-
-          l.x += l.vx * dt;
-          l.y += l.vy * dt;
-          l.z += l.vz * dt;
-
-          l.rx += (l.vrx + flutter * 1.8) * dt;
-          l.ry += l.vry * dt;
-          l.rz += (l.vrz + sideFlutter * 1.6) * dt;
-
-          const floorY = Math.max(getTerrainHeight(l.x, l.z), WATER_LEVEL) + 0.05;
-          if (l.y <= floorY) {
-            l.y = floorY;
-            l.vx = 0;
-            l.vy = 0;
-            l.vz = 0;
-            l.rx = -Math.PI * 0.5;
-            l.settled = true;
-          }
-        } else {
-          // Periodically recycle distant settled leaves back into the sunlit canopy around the hero
-          const dxH = l.x - heroPos.x;
-          const dzH = l.z - heroPos.z;
-          if (dxH * dxH + dzH * dzH > 72 * 72 || (i % 7 === 0 && Math.sin(time * 0.3 + l.flutterPhase) > 0.996)) {
-            l.x = heroPos.x + this.rng.range(-38, 38);
-            l.z = heroPos.z + this.rng.range(-38, 38);
-            l.y = getTerrainHeight(l.x, l.z) + this.rng.range(9.0, 18.0);
-            l.vy = -0.5;
-            l.settled = false;
-          }
+        if (leafDirty) {
+          _dummy.position.set(l.x, l.y, l.z);
+          _dummy.rotation.set(l.rx, l.ry, l.rz);
+          _dummy.scale.setScalar(l.scale);
+          _dummy.updateMatrix();
+          this.leafInst.setMatrixAt(i, _dummy.matrix);
+          this.leafMatrixInitDone[i] = 1;
+          if (i < minLeafDirty) minLeafDirty = i;
+          if (i > maxLeafDirty) maxLeafDirty = i;
         }
       }
-
-      _dummy.position.set(l.x, l.y, l.z);
-      _dummy.rotation.set(l.rx, l.ry, l.rz);
-      _dummy.scale.setScalar(l.scale);
-      _dummy.updateMatrix();
-      this.leafInst.setMatrixAt(i, _dummy.matrix);
+      this.leafInitialized = true;
+      if (maxLeafDirty >= minLeafDirty) {
+        if (useDirty) {
+          this.leafInst.instanceMatrix.clearUpdateRanges();
+          this.leafInst.instanceMatrix.addUpdateRange(minLeafDirty * 16, (maxLeafDirty - minLeafDirty + 1) * 16);
+        }
+        this.leafInst.instanceMatrix.needsUpdate = true;
+      }
     }
-    this.leafInst.instanceMatrix.needsUpdate = true;
 
     // 2. Update pooled footstep dust puffs
+    let minDustDirty = this.dustPool.length;
+    let maxDustDirty = -1;
     for (let i = 0; i < this.dustPool.length; i++) {
       const p = this.dustPool[i];
       if (!p.active) {
-        _dummy.position.set(0, -999, 0);
-        _dummy.scale.setScalar(0.001);
-        _dummy.updateMatrix();
-        this.dustInst.setMatrixAt(i, _dummy.matrix);
+        if (!useDirty || this.dustParked[i] === 0) {
+          _dummy.position.set(0, -999, 0);
+          _dummy.scale.setScalar(0.001);
+          _dummy.updateMatrix();
+          this.dustInst.setMatrixAt(i, _dummy.matrix);
+          this.dustParked[i] = 1;
+          if (i < minDustDirty) minDustDirty = i;
+          if (i > maxDustDirty) maxDustDirty = i;
+        }
         continue;
       }
+      this.dustParked[i] = 0;
       p.age += dt;
       if (p.age >= p.life) {
         p.active = false;
@@ -520,6 +550,9 @@ export class LivingParticlesSystem {
         _dummy.scale.setScalar(0.001);
         _dummy.updateMatrix();
         this.dustInst.setMatrixAt(i, _dummy.matrix);
+        this.dustParked[i] = 1;
+        if (i < minDustDirty) minDustDirty = i;
+        if (i > maxDustDirty) maxDustDirty = i;
         continue;
       }
       const t = p.age / p.life;
@@ -533,8 +566,16 @@ export class LivingParticlesSystem {
       _dummy.scale.setScalar(p.scale * (0.4 + t * 1.45) * (1 - t * 0.65));
       _dummy.updateMatrix();
       this.dustInst.setMatrixAt(i, _dummy.matrix);
+      if (i < minDustDirty) minDustDirty = i;
+      if (i > maxDustDirty) maxDustDirty = i;
     }
-    this.dustInst.instanceMatrix.needsUpdate = true;
+    if (maxDustDirty >= minDustDirty) {
+      if (useDirty) {
+        this.dustInst.instanceMatrix.clearUpdateRanges();
+        this.dustInst.instanceMatrix.addUpdateRange(minDustDirty * 16, (maxDustDirty - minDustDirty + 1) * 16);
+      }
+      this.dustInst.instanceMatrix.needsUpdate = true;
+    }
 
     // 3. Butterflies fluttering over nearby wildflowers (re-center smoothly as hero travels)
     for (let i = 0; i < this.butterflies.length; i++) {

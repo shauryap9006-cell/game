@@ -1,3 +1,4 @@
+import { PERF_FLAGS } from '../core/perfFlags';
 import { BlueprintKind, MaterialCounts } from '../core/types';
 import {
   PLAYABLE_RADIUS,
@@ -6,6 +7,9 @@ import {
   getTerrainNormal,
   sampleTerrain,
 } from '../utils/noise';
+import type { SpatialHash2D } from '../utils/spatialGrid';
+
+const _nearPlacementObstacles: Array<{ x: number; z: number; radius: number }> = [];
 
 export interface BlueprintDefinition {
   kind: BlueprintKind;
@@ -183,7 +187,8 @@ export function validateBuildingPlacement(
   rawZ: number,
   rawYaw: number,
   existing: readonly PlacedStructureRecord[],
-  staticObstacles: ReadonlyArray<{ x: number; z: number; radius: number }>
+  staticObstacles: ReadonlyArray<{ x: number; z: number; radius: number }>,
+  obstacleGrid?: SpatialHash2D<{ x: number; z: number; radius: number }>
 ): PlacementCheckResult {
   const def = BLUEPRINT_CATALOG[kind];
   let x = rawX;
@@ -243,7 +248,11 @@ export function validateBuildingPlacement(
     }
   }
 
-  for (const ob of staticObstacles) {
+  const nearObs =
+    PERF_FLAGS.opt_height_spatial_worker && obstacleGrid
+      ? obstacleGrid.queryRadius(x, z, def.colliderRadius + 3.0, _nearPlacementObstacles)
+      : staticObstacles;
+  for (const ob of nearObs) {
     if (Math.hypot(x - ob.x, z - ob.z) < ob.radius + def.colliderRadius + 0.25) {
       return { valid: false, reason: 'Blocked by tree, rock, or structure', x, y, z, yaw };
     }

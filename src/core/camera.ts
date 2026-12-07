@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { getTerrainHeight } from '../utils/noise';
 import { clamp, damp } from '../utils/random';
+import { SpatialHash2D } from '../utils/spatialGrid';
+import { PERF_FLAGS } from './perfFlags';
 import { TreeCollider } from './types';
+
+const _nearCameraTrees: TreeCollider[] = [];
 
 const _desiredPos = new THREE.Vector3();
 const _targetPos = new THREE.Vector3();
@@ -120,7 +124,8 @@ export class CameraRig {
     lookDeltaX: number,
     lookDeltaY: number,
     zoomDelta: number,
-    trees: readonly TreeCollider[]
+    trees: readonly TreeCollider[],
+    treeGrid?: SpatialHash2D<TreeCollider>
   ): void {
     const sens = 0.0026;
     this.yaw -= lookDeltaX * sens;
@@ -167,8 +172,12 @@ export class CameraRig {
     }
 
     // 2. Pull camera in if a large tree trunk sits between hero and camera
-    for (let i = 0; i < trees.length; i++) {
-      const tr = trees[i];
+    const treeCandidates =
+      PERF_FLAGS.opt_height_spatial_worker && treeGrid
+        ? treeGrid.queryRadius(this.smoothedTarget.x, this.smoothedTarget.z, allowedDist + 4, _nearCameraTrees)
+        : trees;
+    for (let i = 0; i < treeCandidates.length; i++) {
+      const tr = treeCandidates[i];
       const dx = tr.x - this.smoothedTarget.x;
       const dz = tr.z - this.smoothedTarget.z;
       const distSq = dx * dx + dz * dz;

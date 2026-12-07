@@ -19,15 +19,15 @@ export interface PerfFlags {
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
-  opt_height_spatial_worker: false,
-  opt_draw_batching_culling: false,
-  opt_baked_brush_derivatives: false,
-  opt_shadow_cull_cache: false,
-  opt_meshopt_foliage_lods: false,
-  opt_framegraph_post: false,
-  opt_dirty_uploads_anim_warmup: false,
-  opt_ktx2_asset_cache: false,
-  opt_governor_ui_audio: false,
+  opt_height_spatial_worker: true,
+  opt_draw_batching_culling: true,
+  opt_baked_brush_derivatives: true,
+  opt_shadow_cull_cache: true,
+  opt_meshopt_foliage_lods: true,
+  opt_framegraph_post: true,
+  opt_dirty_uploads_anim_warmup: true,
+  opt_ktx2_asset_cache: true,
+  opt_governor_ui_audio: true,
 };
 
 function resolveFlags(): PerfFlags {

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { WATER_FRAGMENT_SHADER, WATER_VERTEX_SHADER } from '../shaders/water.glsl';
@@ -21,6 +22,7 @@ import {
   getStreamCenterX,
   getTerrainHeight,
 } from '../utils/noise';
+import { consolidateStaticMeshesByMaterial } from './batchUtils';
 import { DisposableBag, addPaintedMesh, createChiseledRockGeometry, createPleatedLatheGeometry } from './sharedMesh';
 
 interface RippleRingMeta {
@@ -54,6 +56,7 @@ export class PaintedWaterSystem {
   private koiInst: THREE.InstancedMesh | null = null;
   private readonly koiList: KoiMeta[] = [];
   private rowboatGroup: THREE.Group | null = null;
+  private readonly waterfallMeshes: THREE.Mesh[] = [];
   private readonly _dummy = new THREE.Object3D();
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
@@ -132,7 +135,13 @@ export class PaintedWaterSystem {
     );
     const puffCount = 28;
     this.splashSprites = new THREE.InstancedMesh(puffGeo, puffMat, puffCount);
-    this.splashSprites.frustumCulled = false;
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      this.splashSprites.boundingSphere = new THREE.Sphere(new THREE.Vector3(47.4, WATER_LEVEL + 1.5, -22.6), 9.0);
+      this.splashSprites.frustumCulled = true;
+      this.splashSprites.matrixAutoUpdate = false;
+    } else {
+      this.splashSprites.frustumCulled = false;
+    }
     this.splashSprites.renderOrder = 5;
     for (let i = 0; i < puffCount; i++) {
       this.splashMeta.push({
@@ -143,6 +152,20 @@ export class PaintedWaterSystem {
       });
     }
     this.group.add(this.splashSprites);
+
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      const skipNodes = new Set<THREE.Object3D>([waterMesh, lakeMesh, this.splashSprites]);
+      for (const wf of this.waterfallMeshes) skipNodes.add(wf);
+      for (const rp of this.ripples) skipNodes.add(rp.mesh);
+      for (const lp of this.lilyPads) skipNodes.add(lp.mesh);
+      if (this.rowboatGroup) skipNodes.add(this.rowboatGroup);
+      if (this.koiInst) skipNodes.add(this.koiInst);
+      consolidateStaticMeshesByMaterial(this.group, skipNodes, this.bag, 140);
+      waterMesh.matrixAutoUpdate = false;
+      lakeMesh.matrixAutoUpdate = false;
+      for (const wf of this.waterfallMeshes) wf.matrixAutoUpdate = false;
+      this.group.matrixAutoUpdate = false;
+    }
 
     scene.add(this.group);
   }
@@ -260,6 +283,7 @@ export class PaintedWaterSystem {
       mesh.rotation.y = fallAngle;
       mesh.renderOrder = s.order;
       this.group.add(mesh);
+      this.waterfallMeshes.push(mesh);
     }
 
     const cliffMat = this.bag.add(
@@ -644,7 +668,18 @@ export class PaintedWaterSystem {
       })
     );
 
-    const padGeo = this.bag.add(new THREE.CylinderGeometry(0.65, 0.65, 0.04, 24, 1, false, 0, Math.PI * 1.84));
+    const padGeo = this.bag.add(
+      new THREE.CylinderGeometry(
+        0.65,
+        0.65,
+        0.04,
+        PERF_FLAGS.opt_meshopt_foliage_lods ? 14 : 24,
+        1,
+        false,
+        0,
+        Math.PI * 1.84
+      )
+    );
     const lotusParts: THREE.BufferGeometry[] = [];
     for (let ring = 0; ring < 2; ring++) {
       const petals = ring === 0 ? 8 : 6;
@@ -653,7 +688,11 @@ export class PaintedWaterSystem {
       const scale = ring === 0 ? 1.0 : 0.78;
       for (let p = 0; p < petals; p++) {
         const ang = (p / petals) * Math.PI * 2 + ring * 0.35;
-        const pet = new THREE.SphereGeometry(0.11 * scale, 8, 6);
+        const pet = new THREE.SphereGeometry(
+          0.11 * scale,
+          PERF_FLAGS.opt_meshopt_foliage_lods ? 6 : 8,
+          PERF_FLAGS.opt_meshopt_foliage_lods ? 4 : 6
+        );
         pet.scale(0.55, 1.35, 0.25);
         pet.translate(0, 0.10 * scale, 0);
         pet.rotateX(tilt);
@@ -776,7 +815,13 @@ export class PaintedWaterSystem {
       inst.setColorAt(i, col);
     }
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    inst.frustumCulled = false;
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      inst.boundingSphere = new THREE.Sphere(new THREE.Vector3(135, WATER_LEVEL, 65), 145);
+      inst.frustumCulled = true;
+      inst.matrixAutoUpdate = false;
+    } else {
+      inst.frustumCulled = false;
+    }
     this.koiInst = inst;
     this.group.add(inst);
   }

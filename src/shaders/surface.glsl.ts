@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { FAST_NORMAL_MATRIX_GLSL, PAINTERLY_COMMON_GLSL, SharedPainterlyUniforms } from './painterlyChunks';
 
 export const SURFACE_VERTEX_SHADER = /* glsl */ `
@@ -18,9 +19,23 @@ varying vec2 vUv;
 varying vec3 vInstanceColor;
 varying vec3 vLocalPos;
 
+#ifdef USE_VERTEX_ACCENT
+attribute vec3 aBaseColor;
+attribute vec4 aAccentRim;
+varying vec3 vVertBaseColor;
+varying vec3 vVertAccentColor;
+varying float vVertRimStrength;
+#endif
+
 void main() {
   vUv = uv;
   vLocalPos = position;
+
+  #ifdef USE_VERTEX_ACCENT
+    vVertBaseColor = aBaseColor;
+    vVertAccentColor = aAccentRim.rgb;
+    vVertRimStrength = aAccentRim.a;
+  #endif
 
   #ifdef USE_INSTANCING_COLOR
     vInstanceColor = instanceColor;
@@ -92,6 +107,8 @@ void main() {
 
 export const SURFACE_FRAGMENT_SHADER = /* glsl */ `
 uniform sampler2D uBrushMap;
+uniform sampler2D uDerivMap;
+uniform float uDerivChannel;
 uniform sampler2D uAlphaMap;
 uniform float uUseAlphaMap;
 uniform vec3 uBaseColor;
@@ -121,6 +138,12 @@ varying vec2 vUv;
 varying vec3 vInstanceColor;
 varying vec3 vLocalPos;
 
+#ifdef USE_VERTEX_ACCENT
+varying vec3 vVertBaseColor;
+varying vec3 vVertAccentColor;
+varying float vVertRimStrength;
+#endif
+
 ${PAINTERLY_COMMON_GLSL}
 
 vec3 sampleTriplanar(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
@@ -132,6 +155,45 @@ vec3 sampleTriplanar(sampler2D tex, vec3 p, vec3 n, float scale, vec2 shimmer) {
   vec3 cz = texture2D(tex, p.xy * scale + shimmer).rgb;
   return cx * blend.x + cy * blend.y + cz * blend.z;
 }
+
+#ifdef USE_BAKED_DERIV
+vec2 sampleTriplanarBakedGrad(
+  sampler2D derivTex,
+  float ch,
+  vec3 p,
+  vec3 n,
+  float scale,
+  vec2 shimmer,
+  vec3 T,
+  vec3 B,
+  float eps
+) {
+  vec3 blend = pow(abs(n), vec3(3.0));
+  vec3 activeMask = step(vec3(0.02), blend);
+  vec3 normBlend = (blend * activeMask) / max(dot(blend, activeMask), 0.0001);
+  float scaleFactor = (eps * scale) / 0.032;
+  vec2 outDiff = vec2(0.0);
+  if (normBlend.x > 0.0) {
+    vec4 s = texture2D(derivTex, p.zy * scale + shimmer);
+    vec2 g = (ch > 0.5 ? s.ba : s.rg) * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.x * (g.x * T.z + g.y * T.y);
+    outDiff.y += normBlend.x * (g.x * B.z + g.y * B.y);
+  }
+  if (normBlend.y > 0.0) {
+    vec4 s = texture2D(derivTex, p.xz * scale + shimmer);
+    vec2 g = (ch > 0.5 ? s.ba : s.rg) * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.y * (g.x * T.x + g.y * T.z);
+    outDiff.y += normBlend.y * (g.x * B.x + g.y * B.z);
+  }
+  if (normBlend.z > 0.0) {
+    vec4 s = texture2D(derivTex, p.xy * scale + shimmer);
+    vec2 g = (ch > 0.5 ? s.ba : s.rg) * (255.0 / 127.0) - (128.0 / 127.0);
+    outDiff.x += normBlend.z * (g.x * T.x + g.y * T.y);
+    outDiff.y += normBlend.z * (g.x * B.x + g.y * B.y);
+  }
+  return outDiff * scaleFactor;
+}
+#endif
 
 void main() {
   if (uUseAlphaMap > 0.5) {
@@ -151,18 +213,33 @@ void main() {
   float strokeTone = brush.g;
   float strokeRidge = brush.b;
 
-  vec3 albedo = mix(uBaseColor, uAccentColor, smoothstep(0.24, 0.78, strokeTone)) * vInstanceColor;
+  #ifdef USE_VERTEX_ACCENT
+    vec3 matBaseColor = vVertBaseColor;
+    vec3 matAccentColor = vVertAccentColor;
+    float matRimStrength = vVertRimStrength;
+  #else
+    vec3 matBaseColor = uBaseColor;
+    vec3 matAccentColor = uAccentColor;
+    float matRimStrength = uRimStrength;
+  #endif
+
+  vec3 albedo = mix(matBaseColor, matAccentColor, smoothstep(0.24, 0.78, strokeTone)) * vInstanceColor;
   albedo = shiftHueValue(albedo, (strokeTone - 0.5) * uColorJitter, (strokeHeight - 0.5) * uColorJitter * 1.15);
 
   // Smooth tangent-space triplanar central differences (zero 2x2 hardware dFdx/dFdy quad noise)
   vec3 surfT, surfB;
   computeOrthoBasis(N, surfT, surfB);
   float eps = clamp(0.032 / max(uBrushScale, 0.15), 0.014, 0.14);
-  float hL = sampleTriplanar(uBrushMap, vWorldPos - surfT * eps, N, uBrushScale, shimmer).r;
-  float hR = sampleTriplanar(uBrushMap, vWorldPos + surfT * eps, N, uBrushScale, shimmer).r;
-  float hD = sampleTriplanar(uBrushMap, vWorldPos - surfB * eps, N, uBrushScale, shimmer).r;
-  float hU = sampleTriplanar(uBrushMap, vWorldPos + surfB * eps, N, uBrushScale, shimmer).r;
-  vec3 impastoN = applyTangentSlopeNormal(N, surfT, surfB, (hR - hL) * 4.2, (hU - hD) * 4.2, 0.24);
+  #ifdef USE_BAKED_DERIV
+    vec2 dh = sampleTriplanarBakedGrad(uDerivMap, uDerivChannel, vWorldPos, N, uBrushScale, shimmer, surfT, surfB, eps);
+    vec3 impastoN = applyTangentSlopeNormal(N, surfT, surfB, dh.x * 4.2, dh.y * 4.2, 0.24);
+  #else
+    float hL = sampleTriplanar(uBrushMap, vWorldPos - surfT * eps, N, uBrushScale, shimmer).r;
+    float hR = sampleTriplanar(uBrushMap, vWorldPos + surfT * eps, N, uBrushScale, shimmer).r;
+    float hD = sampleTriplanar(uBrushMap, vWorldPos - surfB * eps, N, uBrushScale, shimmer).r;
+    float hU = sampleTriplanar(uBrushMap, vWorldPos + surfB * eps, N, uBrushScale, shimmer).r;
+    vec3 impastoN = applyTangentSlopeNormal(N, surfT, surfB, (hR - hL) * 4.2, (hU - hD) * 4.2, 0.24);
+  #endif
 
   float cloudSun = sampleCloudShadow(vWorldPos.xz, uTime, uWindDir);
   vec3 lit = applyPainterlyLighting(
@@ -176,7 +253,7 @@ void main() {
     uSunGlowColor,
     strokeHeight,
     strokeRidge,
-    uRimStrength,
+    matRimStrength,
     mix(0.84, 1.0, cloudSun)
   );
 
@@ -222,12 +299,21 @@ export function createPainterlySurfaceMaterial(
     : base.clone().offsetHSL(0.03, 0.06, 0.09);
   const contrast = opts.strokeContrast ?? 0.65;
 
+  // Close-up foreground props/stone stay on exact central-difference relief so cel-ramp steps remain pixel-identical;
+  // terrain & foliage shaders consume the baked derivative maps across high-overdraw landscape pixels.
+  const derivMap = null;
+  const derivChannel = 0.0;
+  const useBakedDeriv = false;
+
   return new THREE.ShaderMaterial({
     vertexShader: SURFACE_VERTEX_SHADER,
     fragmentShader: SURFACE_FRAGMENT_SHADER,
     side: opts.side ?? THREE.FrontSide,
+    defines: useBakedDeriv ? { USE_BAKED_DERIV: '' } : undefined,
     uniforms: {
       uBrushMap: { value: opts.brushMap },
+      uDerivMap: { value: derivMap ?? opts.brushMap },
+      uDerivChannel: { value: derivChannel },
       uAlphaMap: { value: opts.alphaMap ?? opts.brushMap },
       uUseAlphaMap: { value: opts.alphaMap ? 1.0 : 0.0 },
       uBaseColor: { value: base },

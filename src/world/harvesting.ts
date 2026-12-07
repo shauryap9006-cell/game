@@ -1,11 +1,14 @@
 import * as CANNON from 'cannon-es';
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { ResourceKey, TreeCollider } from '../core/types';
+
+const _fallAxis = new THREE.Vector3();
 import { ForestPhysicsWorld } from '../physics/world';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
-import { createConfiguredGltfLoader } from '../utils/gltfLoader';
+import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
 import {
   PLAYABLE_RADIUS,
   WATER_LEVEL,
@@ -86,6 +89,8 @@ export class HarvestingSystem {
   private readonly allTrees: TreeCollider[];
 
   private readonly dropTemplates = new Map<string, THREE.Object3D>();
+  private sharedHeartGeo: THREE.OctahedronGeometry | null = null;
+  private sharedHeartMat: THREE.MeshStandardMaterial | null = null;
   private readonly activeDrops: DropItem[] = [];
   private readonly fallingTrunks: FallingTrunk[] = [];
   private readonly cutTrees: CutTreeRecord[] = [];
@@ -144,7 +149,9 @@ export class HarvestingSystem {
     await Promise.all(
       entries.map(async ([key, url]) => {
         try {
-          const gltf = await loader.loadAsync(url);
+          const gltf = PERF_FLAGS.opt_ktx2_asset_cache
+            ? await loadSharedGltf(url, loader)
+            : await loader.loadAsync(url);
           const box = new THREE.Box3().setFromObject(gltf.scene);
           const size = box.getSize(new THREE.Vector3());
           const center = box.getCenter(new THREE.Vector3());
@@ -162,7 +169,10 @@ export class HarvestingSystem {
             m.castShadow = true;
             m.receiveShadow = true;
             const mats = Array.isArray(m.material) ? m.material : [m.material];
-            for (const mat of mats) {
+            const clonedMats: THREE.Material[] = [];
+            for (const orig of mats) {
+              if (!orig) continue;
+              const mat = orig.clone();
               if (mat instanceof THREE.MeshStandardMaterial) {
                 mat.color.multiplyScalar(1.22);
                 mat.metalness = Math.min(mat.metalness, 0.12);
@@ -172,6 +182,12 @@ export class HarvestingSystem {
                   mat.emissiveIntensity = 0.45;
                 }
               }
+              clonedMats.push(mat);
+            }
+            if (Array.isArray(m.material)) {
+              m.material = clonedMats;
+            } else if (clonedMats[0]) {
+              m.material = clonedMats[0];
             }
           });
           this.dropTemplates.set(key, wrapper);
@@ -270,16 +286,31 @@ export class HarvestingSystem {
     const radius = 0.26;
     const grp = new THREE.Group();
     if (kind === 'heart') {
-      const heartGeo = new THREE.OctahedronGeometry(0.24, 1);
-      const heartMat = new THREE.MeshStandardMaterial({
-        color: 0xff5470,
-        emissive: 0xff2b55,
-        emissiveIntensity: 0.65,
-        roughness: 0.35,
-      });
-      this.bag.add(heartGeo);
-      this.bag.add(heartMat);
-      grp.add(new THREE.Mesh(heartGeo, heartMat));
+      if (PERF_FLAGS.opt_dirty_uploads_anim_warmup) {
+        if (!this.sharedHeartGeo) this.sharedHeartGeo = this.bag.add(new THREE.OctahedronGeometry(0.24, 1));
+        if (!this.sharedHeartMat) {
+          this.sharedHeartMat = this.bag.add(
+            new THREE.MeshStandardMaterial({
+              color: 0xff5470,
+              emissive: 0xff2b55,
+              emissiveIntensity: 0.65,
+              roughness: 0.35,
+            })
+          );
+        }
+        grp.add(new THREE.Mesh(this.sharedHeartGeo, this.sharedHeartMat));
+      } else {
+        const heartGeo = new THREE.OctahedronGeometry(0.24, 1);
+        const heartMat = new THREE.MeshStandardMaterial({
+          color: 0xff5470,
+          emissive: 0xff2b55,
+          emissiveIntensity: 0.65,
+          roughness: 0.35,
+        });
+        this.bag.add(heartGeo);
+        this.bag.add(heartMat);
+        grp.add(new THREE.Mesh(heartGeo, heartMat));
+      }
     } else {
       const tpl = this.dropTemplates.get(kind);
       if (tpl) {
@@ -467,8 +498,8 @@ export class HarvestingSystem {
       const t = Math.min(1, f.age / f.duration);
       const angle = (t * t) * (Math.PI * 0.47);
       // Tilt around horizontal axis perpendicular to fall direction
-      const axis = new THREE.Vector3(f.dirZ, 0, -f.dirX).normalize();
-      f.mesh.setRotationFromAxisAngle(axis, angle);
+      _fallAxis.set(f.dirZ, 0, -f.dirX).normalize();
+      f.mesh.setRotationFromAxisAngle(_fallAxis, angle);
 
       if (t >= 1 && !f.finished) {
         f.finished = true;
@@ -493,7 +524,10 @@ export class HarvestingSystem {
     for (let i = this.activeDrops.length - 1; i >= 0; i--) {
       const d = this.activeDrops[i];
       d.age += dt;
-      this.physics.resolveTerrainContact(d.body, d.radius, dt);
+      const isSleeping = PERF_FLAGS.opt_height_spatial_worker && d.body.sleepState === CANNON.Body.SLEEPING;
+      if (!isSleeping) {
+        this.physics.resolveTerrainContact(d.body, d.radius, dt);
+      }
 
       const dx = heroPos.x - d.body.position.x;
       const dz = heroPos.z - d.body.position.z;
@@ -513,11 +547,13 @@ export class HarvestingSystem {
         }
       }
 
-      d.mesh.position.set(d.body.position.x, d.body.position.y, d.body.position.z);
-      if (d.kind === 'crystal' || d.kind === 'heart') {
-        d.mesh.rotation.y += dt * 2.8;
-      } else {
-        d.mesh.quaternion.set(d.body.quaternion.x, d.body.quaternion.y, d.body.quaternion.z, d.body.quaternion.w);
+      if (!isSleeping || d.kind === 'crystal' || d.kind === 'heart') {
+        d.mesh.position.set(d.body.position.x, d.body.position.y, d.body.position.z);
+        if (d.kind === 'crystal' || d.kind === 'heart') {
+          d.mesh.rotation.y += dt * 2.8;
+        } else {
+          d.mesh.quaternion.set(d.body.quaternion.x, d.body.quaternion.y, d.body.quaternion.z, d.body.quaternion.w);
+        }
       }
     }
 

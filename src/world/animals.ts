@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { BiomeId } from '../core/types';
 import { createConfiguredGltfLoader } from '../utils/gltfLoader';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
@@ -7,6 +8,7 @@ import { createInkOutlineMaterial, createPainterlySurfaceMaterial } from '../sha
 import { BrushTextureSet } from '../textures/brushAtlas';
 import { WATER_LEVEL, getTerrainHeight } from '../utils/noise';
 import { SeededRandom, clamp, damp, wrapAngle } from '../utils/random';
+import { consolidatePivotWithVertexAccent, consolidateStaticMeshesByMaterial } from './batchUtils';
 import { AnimalBrainState, AnimalSpecies, WORLD_WILDLIFE_PLACEMENTS, stepAnimalBrain } from './animalBrain';
 import {
   MammalBuildPalette,
@@ -39,11 +41,13 @@ interface AnimalActor {
   hasAntlers?: boolean;
   preferEatingIdle?: boolean;
   gltfRig?: GltfAnimatedInstance;
+  animAccum?: number;
 }
 
 interface GltfSkyFlier {
   root: THREE.Group;
   mixer: THREE.AnimationMixer;
+  animAccum?: number;
   homeX: number;
   homeZ: number;
   rx: number;
@@ -1075,10 +1079,52 @@ export class WoodlandAnimals {
       this.group.add(bird.root);
     }
 
+    if (PERF_FLAGS.opt_draw_batching_culling) {
+      this.consolidateProceduralAnimalPivots();
+    }
+
     scene.add(this.group);
 
     if (typeof window !== 'undefined') {
       void this.loadExternalWildlifeModels();
+    }
+  }
+
+  private consolidateProceduralAnimalPivots(): void {
+    const mergePivotSet = (pivots: Array<THREE.Object3D | undefined>): void => {
+      const skip = new Set<THREE.Object3D>();
+      for (const p of pivots) {
+        if (p) skip.add(p);
+      }
+      for (const p of pivots) {
+        if (!p) continue;
+        // Temporarily un-skip only `p` while keeping its descendant child pivots skipped
+        skip.delete(p);
+        consolidateStaticMeshesByMaterial(p, skip, this.bag, 0);
+        consolidatePivotWithVertexAccent(p, skip, this.bag);
+        skip.add(p);
+      }
+    };
+
+    for (let i = 0; i < this.actors.length; i++) {
+      const act = this.actors[i];
+      if (act.brain.species === 'fox' || act.brain.species === 'deer') continue;
+      const pivots: Array<THREE.Object3D | undefined> = [
+        act.body,
+        act.head,
+        act.earL,
+        act.earR,
+        act.tail,
+        act.wingL,
+        act.wingR,
+      ];
+      if (act.legs) pivots.push(...act.legs);
+      mergePivotSet(pivots);
+    }
+
+    for (let i = 0; i < this.songbirds.length; i++) {
+      const sb = this.songbirds[i];
+      mergePivotSet([sb.body, sb.head, sb.wingL, sb.wingR, sb.tail, ...sb.legs]);
     }
   }
 
@@ -1108,7 +1154,11 @@ export class WoodlandAnimals {
             : null;
       if (!tpl) continue;
       const inst = instantiateGltfAnimal(tpl, !!act.preferEatingIdle, act.brain.phase);
-      act.body.visible = false;
+      if (PERF_FLAGS.opt_draw_batching_culling) {
+        act.root.remove(act.body);
+      } else {
+        act.body.visible = false;
+      }
       act.root.add(inst.mount);
       act.gltfRig = inst;
     }
@@ -1639,7 +1689,7 @@ export class WoodlandAnimals {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(pos[0], pos[1], pos[2]);
       if (rot) m.rotation.set(rot[0], rot[1], rot[2]);
-      m.castShadow = true;
+      m.castShadow = !PERF_FLAGS.opt_shadow_cull_cache;
       parent.add(m);
       return m;
     };
@@ -1706,9 +1756,13 @@ export class WoodlandAnimals {
     };
   }
 
+  private animTick = 0;
+
   public update(dt: number, time: number, heroPos: THREE.Vector3, heroSpeed: number): void {
     const safeDt = Math.min(Math.max(dt, 0), 0.1);
     const rngNext = () => this.rng.next();
+    this.animTick++;
+    const useAnimLod = PERF_FLAGS.opt_dirty_uploads_anim_warmup;
 
     for (let i = 0; i < this.actors.length; i++) {
       const act = this.actors[i];
@@ -1725,7 +1779,17 @@ export class WoodlandAnimals {
 
       if (act.gltfRig) {
         const loco = b.state === 'flee' || b.speed > 3.2 ? 'run' : b.speed > 0.15 ? 'walk' : 'idle';
-        updateGltfLocomotion(act.gltfRig, loco, b.speed, safeDt);
+        if (useAnimLod && distSq > 32 * 32) {
+          act.animAccum = (act.animAccum ?? 0) + safeDt;
+          const stride = distSq > 75 * 75 ? 3 : 2;
+          if ((i + this.animTick) % stride === 0) {
+            updateGltfLocomotion(act.gltfRig, loco, b.speed, act.animAccum);
+            act.animAccum = 0;
+          }
+        } else {
+          act.animAccum = 0;
+          updateGltfLocomotion(act.gltfRig, loco, b.speed, safeDt);
+        }
         continue;
       }
 
@@ -1959,7 +2023,17 @@ export class WoodlandAnimals {
       }
       fl.root.position.set(fl.x, flyY, fl.z);
       fl.root.rotation.set(0, fl.yaw, fl.speed > 0 ? -0.18 : 0.18);
-      fl.mixer.update(safeDt);
+      if (useAnimLod && distSq > 35 * 35) {
+        fl.animAccum = (fl.animAccum ?? 0) + safeDt;
+        const stride = distSq > 85 * 85 ? 3 : 2;
+        if ((i + this.animTick) % stride === 0) {
+          fl.mixer.update(fl.animAccum);
+          fl.animAccum = 0;
+        }
+      } else {
+        fl.animAccum = 0;
+        fl.mixer.update(safeDt);
+      }
     }
   }
 
@@ -1968,12 +2042,12 @@ export class WoodlandAnimals {
     for (const act of this.actors) {
       if (act.gltfRig) {
         act.gltfRig.mixer.stopAllAction();
-        act.gltfRig.mixer.uncacheRoot(act.gltfRig.mount);
+        act.gltfRig.mixer.uncacheRoot(act.gltfRig.mixer.getRoot());
       }
     }
     for (const fl of this.gltfFliers) {
       fl.mixer.stopAllAction();
-      fl.mixer.uncacheRoot(fl.root);
+      fl.mixer.uncacheRoot(fl.mixer.getRoot());
     }
     this.bag.dispose();
   }

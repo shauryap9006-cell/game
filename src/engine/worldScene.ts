@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { HeroAnimState, HeroCharacter, createIdleAnimState } from '../characters/hero';
 import { SurvivalInventory } from '../core/inventory';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { GameSettings, HeroId, LoadingProgress, QualityPreset, TreeCollider } from '../core/types';
 import { WindSystem } from '../core/wind';
 import { CylinderObstacle } from '../physics/controller';
@@ -8,6 +9,7 @@ import { ForestPhysicsWorld } from '../physics/world';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { BrushTextureSet } from '../textures/brushAtlas';
 import { WORLD_LANDMARKS, getWalkableHeight } from '../utils/noise';
+import { SpatialHash2D } from '../utils/spatialGrid';
 import { WoodlandAnimals } from '../world/animals';
 import { BuildingWorldManager } from '../world/buildingSystem';
 import { HarvestingSystem } from '../world/harvesting';
@@ -80,9 +82,12 @@ export class WorldScene {
 
   public allTrees: TreeCollider[] = [];
   public obstacles: CylinderObstacle[] = [];
+  public readonly treeGrid = new SpatialHash2D<TreeCollider>(32);
+  public readonly obstacleGrid = new SpatialHash2D<CylinderObstacle>(32);
   public readonly discoveredLandmarks = new Set<string>(['elder_tree']);
 
   private readonly _zeroVel = new THREE.Vector3();
+  private readonly _nearShakeTrees: TreeCollider[] = [];
 
   public async build(
     scene: THREE.Scene,
@@ -126,6 +131,8 @@ export class WorldScene {
       ...this.landmarks.staticColliders.map((c) => ({ x: c.x, z: c.z, radius: c.radius })),
       ...this.undergrowth.rockColliders.map((r) => ({ x: r.x, z: r.z, radius: r.radius })),
     ];
+    this.treeGrid.rebuild(this.allTrees);
+    this.obstacleGrid.rebuild(this.obstacles);
 
     this.physics = new ForestPhysicsWorld(scene, shared, brushes);
     for (const c of this.allTrees) {
@@ -188,6 +195,9 @@ export class WorldScene {
   ): void {
     this.sky.update(timeOfDay, cameraPos, heroPos, scene);
     shared.uHeroPos.value.copy(heroPos);
+    if (PERF_FLAGS.opt_meshopt_foliage_lods) {
+      this.trees.updateLOD(cameraPos);
+    }
   }
 
   public updateSimulation(
@@ -223,6 +233,9 @@ export class WorldScene {
     if (!params.isPlaying) {
       this.sky.update(settings.timeOfDay, params.cameraPos, params.heroPos, scene);
     }
+    if (PERF_FLAGS.opt_meshopt_foliage_lods) {
+      this.trees.updateLOD(params.cameraPos);
+    }
 
     this.water.update(params.simTime, params.cameraPos);
     const orbRes = this.landmarks.update(
@@ -233,7 +246,7 @@ export class WorldScene {
       params.cameraPos,
       shared.uNightFactor.value
     );
-    this.buildings.updateNightLighting(params.simTime, shared.uNightFactor.value);
+    this.buildings.updateNightLighting(params.simTime, shared.uNightFactor.value, params.heroPos);
 
     let newlyDiscoveredLandmarkName: string | null = null;
     if (params.isPlaying) {
@@ -246,7 +259,7 @@ export class WorldScene {
         }
       }
 
-      const buildingRecords = this.buildings.placed.map((p) => p.record);
+      const buildingRecords = this.buildings.getPlacedRecords();
       this.harvesting.update(params.dt, params.heroPos, params.dayFloat, (kind, amount) => {
         params.onCollectPickup(kind, amount);
       });
@@ -271,7 +284,8 @@ export class WorldScene {
             }
           },
           onMonsterAttackSound: params.onMonsterAttackSound,
-        }
+        },
+        this.obstacleGrid
       );
     }
 
@@ -314,6 +328,8 @@ export class WorldScene {
     const rocks = this.undergrowth.rockColliders.map((r) => ({ x: r.x, z: r.z, radius: r.radius }));
     const builtCols = this.buildings.placed.map((p) => ({ x: p.record.x, z: p.record.z, radius: p.record.colliderRadius }));
     this.obstacles = [...baseTrees, ...staticCols, ...rocks, ...builtCols];
+    this.treeGrid.rebuild(this.allTrees);
+    this.obstacleGrid.rebuild(this.obstacles);
   }
 
   public triggerTreeShake(shared: SharedPainterlyUniforms, tree: TreeCollider): void {
@@ -327,8 +343,11 @@ export class WorldScene {
   public findNearestShakeableTree(hx: number, hz: number): TreeCollider | null {
     let best: TreeCollider | null = null;
     let bestDistSq = 4.6 * 4.6;
-    for (let i = 0; i < this.allTrees.length; i++) {
-      const tr = this.allTrees[i];
+    const candidates = PERF_FLAGS.opt_height_spatial_worker
+      ? this.treeGrid.queryRadius(hx, hz, 6.0, this._nearShakeTrees)
+      : this.allTrees;
+    for (let i = 0; i < candidates.length; i++) {
+      const tr = candidates[i];
       if (tr.felled) continue;
       const dx = tr.x - hx;
       const dz = tr.z - hz;

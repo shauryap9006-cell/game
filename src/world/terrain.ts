@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { TERRAIN_FRAGMENT_SHADER, TERRAIN_VERTEX_SHADER } from '../shaders/terrain.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
@@ -20,9 +21,11 @@ export class PaintedTerrain {
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
     this.material = this.bag.add(
       new THREE.ShaderMaterial({
+        defines: PERF_FLAGS.opt_baked_brush_derivatives ? { USE_BAKED_DERIV: '' } : undefined,
         uniforms: {
           uImpastoMap: { value: brushes.impastoMap },
           uBarkMap: { value: brushes.barkSmearMap },
+          uBrushDerivMap: { value: brushes.brushDerivMap },
           uTime: shared.uTime,
           uSunDir: shared.uSunDir,
           uSunColor: shared.uSunColor,
@@ -119,7 +122,7 @@ export class PaintedTerrain {
         chunk.position.set(cx, 0, cz);
         chunk.matrixAutoUpdate = false;
         chunk.updateMatrix();
-        chunk.receiveShadow = true;
+        chunk.receiveShadow = !PERF_FLAGS.opt_shadow_cull_cache;
         this.group.add(chunk);
       }
     }

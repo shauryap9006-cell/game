@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { BrushTextureSet } from '../textures/brushAtlas';
 import { WATER_LEVEL, WORLD_UPDRAFTS, getTerrainHeight } from '../utils/noise';
 import { SeededRandom } from '../utils/random';
@@ -76,6 +77,8 @@ export class WorldVfxSystem {
   // Campfire emitter coords
   private readonly campfireSpots: readonly THREE.Vector3[];
   private emberTimer = 0;
+  private readonly sparkParked = new Uint8Array(96);
+  private readonly ribbonParked = new Uint8Array(28);
 
   constructor(scene: THREE.Scene, brushes: BrushTextureSet, campfireSpots: readonly THREE.Vector3[]) {
     this.campfireSpots = campfireSpots;
@@ -303,16 +306,25 @@ export class WorldVfxSystem {
     }
 
     // Step sparks
+    const useDirty = PERF_FLAGS.opt_dirty_uploads_anim_warmup;
     let sparkColorDirty = false;
+    let minSparkDirty = this.sparks.length;
+    let maxSparkDirty = -1;
     for (let i = 0; i < this.sparks.length; i++) {
       const sp = this.sparks[i];
       if (!sp.active) {
-        _dummy.position.set(0, -999, 0);
-        _dummy.scale.setScalar(0.001);
-        _dummy.updateMatrix();
-        this.sparkInst.setMatrixAt(i, _dummy.matrix);
+        if (!useDirty || this.sparkParked[i] === 0) {
+          _dummy.position.set(0, -999, 0);
+          _dummy.scale.setScalar(0.001);
+          _dummy.updateMatrix();
+          this.sparkInst.setMatrixAt(i, _dummy.matrix);
+          this.sparkParked[i] = 1;
+          if (i < minSparkDirty) minSparkDirty = i;
+          if (i > maxSparkDirty) maxSparkDirty = i;
+        }
         continue;
       }
+      this.sparkParked[i] = 0;
       sp.age += dt;
       if (sp.age >= sp.life) {
         sp.active = false;
@@ -320,6 +332,9 @@ export class WorldVfxSystem {
         _dummy.scale.setScalar(0.001);
         _dummy.updateMatrix();
         this.sparkInst.setMatrixAt(i, _dummy.matrix);
+        this.sparkParked[i] = 1;
+        if (i < minSparkDirty) minSparkDirty = i;
+        if (i > maxSparkDirty) maxSparkDirty = i;
         continue;
       }
       const t = sp.age / sp.life;
@@ -337,8 +352,16 @@ export class WorldVfxSystem {
       this.sparkInst.setMatrixAt(i, _dummy.matrix);
       this.sparkInst.setColorAt(i, sp.color);
       sparkColorDirty = true;
+      if (i < minSparkDirty) minSparkDirty = i;
+      if (i > maxSparkDirty) maxSparkDirty = i;
     }
-    this.sparkInst.instanceMatrix.needsUpdate = true;
+    if (maxSparkDirty >= minSparkDirty) {
+      if (useDirty) {
+        this.sparkInst.instanceMatrix.clearUpdateRanges();
+        this.sparkInst.instanceMatrix.addUpdateRange(minSparkDirty * 16, (maxSparkDirty - minSparkDirty + 1) * 16);
+      }
+      this.sparkInst.instanceMatrix.needsUpdate = true;
+    }
     if (sparkColorDirty && this.sparkInst.instanceColor) this.sparkInst.instanceColor.needsUpdate = true;
 
     // Step rings
@@ -358,15 +381,23 @@ export class WorldVfxSystem {
     }
 
     // Step wind ribbons
+    let minRibDirty = this.ribbons.length;
+    let maxRibDirty = -1;
     for (let i = 0; i < this.ribbons.length; i++) {
       const rb = this.ribbons[i];
       if (!rb.active) {
-        _dummy.position.set(0, -999, 0);
-        _dummy.scale.setScalar(0.001);
-        _dummy.updateMatrix();
-        this.ribbonInst.setMatrixAt(i, _dummy.matrix);
+        if (!useDirty || this.ribbonParked[i] === 0) {
+          _dummy.position.set(0, -999, 0);
+          _dummy.scale.setScalar(0.001);
+          _dummy.updateMatrix();
+          this.ribbonInst.setMatrixAt(i, _dummy.matrix);
+          this.ribbonParked[i] = 1;
+          if (i < minRibDirty) minRibDirty = i;
+          if (i > maxRibDirty) maxRibDirty = i;
+        }
         continue;
       }
+      this.ribbonParked[i] = 0;
       rb.age += dt;
       if (rb.age >= rb.life) {
         rb.active = false;
@@ -374,6 +405,9 @@ export class WorldVfxSystem {
         _dummy.scale.setScalar(0.001);
         _dummy.updateMatrix();
         this.ribbonInst.setMatrixAt(i, _dummy.matrix);
+        this.ribbonParked[i] = 1;
+        if (i < minRibDirty) minRibDirty = i;
+        if (i > maxRibDirty) maxRibDirty = i;
         continue;
       }
       const t = rb.age / rb.life;
@@ -382,8 +416,16 @@ export class WorldVfxSystem {
       _dummy.scale.set(1 - t * 0.65, rb.scale * (1.2 - t * 0.5), 1 - t * 0.65);
       _dummy.updateMatrix();
       this.ribbonInst.setMatrixAt(i, _dummy.matrix);
+      if (i < minRibDirty) minRibDirty = i;
+      if (i > maxRibDirty) maxRibDirty = i;
     }
-    this.ribbonInst.instanceMatrix.needsUpdate = true;
+    if (maxRibDirty >= minRibDirty) {
+      if (useDirty) {
+        this.ribbonInst.instanceMatrix.clearUpdateRanges();
+        this.ribbonInst.instanceMatrix.addUpdateRange(minRibDirty * 16, (maxRibDirty - minRibDirty + 1) * 16);
+      }
+      this.ribbonInst.instanceMatrix.needsUpdate = true;
+    }
 
     // Step helical updraft wisps
     for (let i = 0; i < this.wispMeta.length; i++) {
