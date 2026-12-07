@@ -17,6 +17,7 @@ export interface PerfFlags {
   opt_ktx2_asset_cache: boolean;
   opt_governor_ui_audio: boolean;
   feat_water_scene_copy: boolean;
+  feat_water_refraction_absorption: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -30,6 +31,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_ktx2_asset_cache: true,
   opt_governor_ui_audio: true,
   feat_water_scene_copy: true,
+  feat_water_refraction_absorption: true,
 };
 
 function resolveFlags(): PerfFlags {

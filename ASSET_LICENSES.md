@@ -24,6 +24,8 @@ All external and project-generated models, textures, audio assets, and animation
 | Asset | Generator / Source | License |
 |---|---|---|
 | `public/textures/water/river_flow_sdf.png` | CPU-baked offline (`scripts/bake_water_maps.py`, spline tangent + obstacle SDF) | CC0 1.0 Universal / Project-Original |
+| `public/textures/water/water_normal_a.png` | CPU-baked offline (`scripts/bake_water_maps.py`, integer-harmonic Gerstner capillary normal map) | CC0 1.0 Universal / Project-Original |
+| `public/textures/water/water_normal_b.png` | CPU-baked offline (`scripts/bake_water_maps.py`, counter-phase ripple normal map) | CC0 1.0 Universal / Project-Original |
 
 ---
 

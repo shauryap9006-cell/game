@@ -69,12 +69,22 @@ export class PaintedWaterSystem {
     fallbackFlow.colorSpace = THREE.NoColorSpace;
     fallbackFlow.needsUpdate = true;
 
+    const fallbackNorm = this.bag.add(
+      new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, THREE.RGBAFormat)
+    );
+    fallbackNorm.flipY = false;
+    fallbackNorm.colorSpace = THREE.NoColorSpace;
+    fallbackNorm.needsUpdate = true;
+
+    const usePhysical = PERF_FLAGS.feat_water_refraction_absorption;
     const flowBounds = new THREE.Vector4(-20.0, -45.0, 1.0 / 330.0, 1.0 / 370.0);
     const waterMat = this.bag.add(
       new THREE.ShaderMaterial({
         uniforms: {
           uImpastoMap: { value: brushes.impastoMap },
           tFlowSdfMap: { value: fallbackFlow },
+          tNormalMapA: { value: fallbackNorm },
+          tNormalMapB: { value: fallbackNorm },
           tOpaqueColor: { value: null },
           tOpaqueDepth: { value: null },
           uFlowBounds: { value: flowBounds },
@@ -83,6 +93,8 @@ export class PaintedWaterSystem {
           uCameraFar: { value: 1050.0 },
           uHasOpaqueCopy: { value: 0.0 },
           uUseFlowMap: { value: PERF_FLAGS.feat_water_scene_copy ? 1.0 : 0.0 },
+          uUsePhysicalOptics: { value: usePhysical ? 1.0 : 0.0 },
+          uDiscardInLake: { value: usePhysical ? 1.0 : 0.0 },
           uTime: shared.uTime,
           uFlowSpeed: { value: 1.15 },
           uIsWaterfall: { value: 0.0 },
@@ -98,10 +110,12 @@ export class PaintedWaterSystem {
         fragmentShader: WATER_FRAGMENT_SHADER,
         transparent: true,
         depthWrite: false,
+        side: usePhysical ? THREE.DoubleSide : THREE.FrontSide,
       })
     );
     const lakeMat = this.bag.add(waterMat.clone());
     lakeMat.uniforms.uFlowSpeed.value = 0.24;
+    lakeMat.uniforms.uDiscardInLake.value = 0.0;
     lakeMat.uniforms.uFlowBounds.value = flowBounds;
     lakeMat.uniforms.uTime = shared.uTime;
     lakeMat.uniforms.uSunDir = shared.uSunDir;
@@ -129,6 +143,27 @@ export class PaintedWaterSystem {
           m.uniforms.tFlowSdfMap.value = tex;
         }
       });
+      if (usePhysical) {
+        const loadWaterNorm = (url: string, key: 'tNormalMapA' | 'tNormalMapB') => {
+          texLoader.load(url, (tex) => {
+            tex.flipY = false;
+            tex.colorSpace = THREE.NoColorSpace;
+            tex.wrapS = THREE.RepeatWrapping;
+            tex.wrapT = THREE.RepeatWrapping;
+            tex.minFilter = THREE.LinearMipmapLinearFilter;
+            tex.magFilter = THREE.LinearFilter;
+            tex.generateMipmaps = true;
+            tex.anisotropy = 4;
+            tex.needsUpdate = true;
+            this.bag.add(tex);
+            for (const m of this.waterMaterials) {
+              m.uniforms[key].value = tex;
+            }
+          });
+        };
+        loadWaterNorm('/textures/water/water_normal_a.png', 'tNormalMapA');
+        loadWaterNorm('/textures/water/water_normal_b.png', 'tNormalMapB');
+      }
     }
 
     // Spline-aligned stream ribbon: channel-fitted on narrow bends, widened smoothly around Whispering Pond
@@ -163,7 +198,7 @@ export class PaintedWaterSystem {
     const lakeGeo = this.bag.add(new THREE.CircleGeometry(66, PERF_FLAGS.feat_water_scene_copy ? 72 : 64));
     lakeGeo.rotateX(-Math.PI / 2);
     const lakeMesh = new THREE.Mesh(lakeGeo, lakeMat);
-    lakeMesh.position.set(LAKE_CENTER_X, WATER_LEVEL + 0.004, LAKE_CENTER_Z);
+    lakeMesh.position.set(LAKE_CENTER_X, usePhysical ? WATER_LEVEL : WATER_LEVEL + 0.004, LAKE_CENTER_Z);
     lakeMesh.renderOrder = 2;
     if (PERF_FLAGS.feat_water_scene_copy) lakeMesh.layers.set(WATER_RENDER_LAYER);
     this.group.add(lakeMesh);

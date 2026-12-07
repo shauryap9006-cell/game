@@ -15,6 +15,7 @@ varying vec3 vWorldPos;
 varying vec2 vUv;
 varying float vWaveHeight;
 varying vec3 vWaveNormal;
+varying float vViewZ;
 
 void main() {
   vUv = uv;
@@ -24,9 +25,9 @@ void main() {
     float p1 = pos.x * 0.58 + uTime * (1.9 + uFlowSpeed * 0.35);
     float p2 = pos.z * 0.48 - uTime * (1.45 + uFlowSpeed * 0.55);
     float p3 = (pos.x * 0.35 + pos.z * 0.72) - uTime * 2.4;
-    float wave = sin(p1) * 0.036 + cos(p2) * 0.032 + sin(p3) * 0.018;
-    float dwDx = cos(p1) * 0.58 * 0.036 + cos(p3) * 0.35 * 0.018;
-    float dwDz = -sin(p2) * 0.48 * 0.032 + cos(p3) * 0.72 * 0.018;
+    float wave = sin(p1) * 0.022 + cos(p2) * 0.020 + sin(p3) * 0.012;
+    float dwDx = cos(p1) * 0.58 * 0.022 + cos(p3) * 0.35 * 0.012;
+    float dwDz = -sin(p2) * 0.48 * 0.020 + cos(p3) * 0.72 * 0.012;
     pos.y += wave;
     vWaveHeight = wave;
     vWaveNormal = normalize(vec3(-dwDx, 1.0, -dwDz));
@@ -38,14 +39,19 @@ void main() {
   }
 
   vec4 worldPosition = modelMatrix * vec4(pos, 1.0);
+  vec4 mvPos = viewMatrix * worldPosition;
   vWorldPos = worldPosition.xyz;
-  gl_Position = projectionMatrix * viewMatrix * worldPosition;
+  vViewZ = -mvPos.z;
+  gl_Position = projectionMatrix * mvPos;
 }
 `;
 
 export const WATER_FRAGMENT_SHADER = /* glsl */ `
+#include <packing>
 uniform sampler2D uImpastoMap;
 uniform sampler2D tFlowSdfMap;
+uniform sampler2D tNormalMapA;
+uniform sampler2D tNormalMapB;
 uniform sampler2D tOpaqueColor;
 uniform sampler2D tOpaqueDepth;
 uniform vec4 uFlowBounds;
@@ -54,6 +60,8 @@ uniform float uCameraNear;
 uniform float uCameraFar;
 uniform float uHasOpaqueCopy;
 uniform float uUseFlowMap;
+uniform float uUsePhysicalOptics;
+uniform float uDiscardInLake;
 uniform float uTime;
 uniform float uFlowSpeed;
 uniform float uIsWaterfall;
@@ -69,11 +77,147 @@ varying vec3 vWorldPos;
 varying vec2 vUv;
 varying float vWaveHeight;
 varying vec3 vWaveNormal;
+varying float vViewZ;
 
 ${PAINTERLY_COMMON_GLSL}
 
+vec3 unpackNormalTangent(vec3 nTex, vec2 flowDir, float scale) {
+  vec2 perp = vec2(-flowDir.y, flowDir.x);
+  vec2 tn = (nTex.xy * 2.0 - 1.0) * scale;
+  vec2 worldXz = flowDir * tn.y + perp * tn.x;
+  return normalize(vec3(worldXz.x, max(0.2, nTex.z), worldXz.y));
+}
+
 void main() {
+  if (uDiscardInLake > 0.5 && length(vWorldPos.xz - vec2(228.0, 145.0)) < 65.85) {
+    discard;
+  }
+
   vec2 flowUv = vWorldPos.xz * 0.085 - vec2(0.0, uTime * 0.16 * uFlowSpeed);
+  if (uIsWaterfall < 0.5 && uUseFlowMap > 0.5 && uUsePhysicalOptics > 0.5) {
+    vec2 mapUv = clamp((vWorldPos.xz - uFlowBounds.xy) * uFlowBounds.zw, vec2(0.0), vec2(1.0));
+    vec4 flowSample = texture2D(tFlowSdfMap, mapUv);
+    vec2 flowDir = flowSample.rg * 2.0 - 1.0;
+    float dirLen = length(flowDir);
+    flowDir = dirLen > 0.05 ? flowDir / dirLen : vec2(0.0, 1.0);
+    float flowMag = mix(0.24, 1.32, flowSample.b);
+    float sdfClear = clamp((flowSample.a - 1.0 / 255.0) * (255.0 / 254.0), 0.0, 1.0);
+
+    // Dual-phase flow advection (zero seam cycling along river bends & obstacles)
+    float cycleTime = uTime * 0.42 * max(0.22, uFlowSpeed) * flowMag;
+    float phase0 = fract(cycleTime);
+    float phase1 = fract(cycleTime + 0.5);
+    float flowBlend = abs(phase0 * 2.0 - 1.0);
+
+    vec2 uvA = vWorldPos.xz * 0.14;
+    vec2 uvB = vWorldPos.xz * 0.27;
+    vec3 nA0 = texture2D(tNormalMapA, uvA - flowDir * phase0 * 1.5).rgb;
+    vec3 nA1 = texture2D(tNormalMapA, uvA - flowDir * phase1 * 1.5 + vec2(0.37, 0.61)).rgb;
+    vec3 nB0 = texture2D(tNormalMapB, uvB - flowDir * phase0 * 2.1 + vec2(0.21, -0.43)).rgb;
+    vec3 nB1 = texture2D(tNormalMapB, uvB - flowDir * phase1 * 2.1 + vec2(0.57, 0.19)).rgb;
+
+    float distAtten = 1.0 - smoothstep(22.0, 145.0, vViewZ);
+    float normScale = (0.30 + 0.70 * distAtten) * mix(0.65, 1.15, flowSample.b);
+    vec3 wnA = unpackNormalTangent(mix(nA0, nA1, flowBlend), flowDir, 0.38 * normScale);
+    vec3 wnB = unpackNormalTangent(mix(nB0, nB1, flowBlend), flowDir, 0.24 * normScale);
+    vec3 waveN = normalize(vec3(wnA.x + wnB.x, 1.0, wnA.z + wnB.z) + vec3(vWaveNormal.x, 0.0, vWaveNormal.z) * 0.45);
+
+    vec3 viewDir = normalize(cameraPosition - vWorldPos);
+    vec2 screenUv = clamp(gl_FragCoord.xy / max(uScreenSize, vec2(1.0)), vec2(0.001), vec2(0.999));
+
+    if (!gl_FrontFacing) {
+      // Underwater view looking UP at water underside: Snell's Window (~48.6 deg) + Total Internal Reflection
+      vec3 underN = -waveN;
+      float cosUnder = max(dot(viewDir, underN), 0.0);
+      float snellWindow = smoothstep(0.55, 0.72, cosUnder);
+      vec3 skyReflUnder = mix(vec3(0.04, 0.24, 0.34), vec3(0.02, 0.08, 0.18), uNightFactor);
+      vec3 refractedUp = mix(uSkyColor * 0.78, uSunGlowColor * 0.95, 0.25);
+      if (uHasOpaqueCopy > 0.5) {
+        vec2 upUv = clamp(screenUv + waveN.xz * 0.045, vec2(0.002), vec2(0.998));
+        refractedUp = texture2D(tOpaqueColor, upUv).rgb;
+      }
+      // Subtle capillary shimmer inside TIR dome
+      float tirWave = smoothstep(0.45, 0.90, wnA.x * 0.5 + 0.5);
+      vec3 tirCol = mix(skyReflUnder, mix(uSkyColor, vec3(0.14, 0.52, 0.62), 0.6), tirWave * 0.35);
+      vec3 underCol = mix(tirCol, refractedUp * vec3(0.84, 0.96, 1.0), snellWindow);
+      gl_FragColor = vec4(underCol, mix(0.88, 0.96, snellWindow));
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+      return;
+    }
+
+    float opticalDepth = 0.75 * sdfClear;
+    float verticalDepth = 0.65 * sdfClear;
+    vec3 origScene = vec3(0.0);
+    vec3 refractedScene = vec3(0.0);
+
+    if (uHasOpaqueCopy > 0.5) {
+      float rawSceneZ = texture2D(tOpaqueDepth, screenUv).x;
+      float sceneLinearZ = rawSceneZ >= 0.9999 ? uCameraFar : -perspectiveDepthToViewZ(rawSceneZ, uCameraNear, uCameraFar);
+      opticalDepth = max(0.0, sceneLinearZ - vViewZ);
+      verticalDepth = opticalDepth * max(0.24, abs(viewDir.y));
+
+      origScene = texture2D(tOpaqueColor, screenUv).rgb;
+      // Depth-clamped refraction offset so shallow edges stay flush and dry objects never bleed
+      float refrAmt = 0.028 * smoothstep(0.04, 0.52, opticalDepth) * (0.35 + 0.65 * distAtten);
+      vec2 refrUv = clamp(screenUv + waveN.xz * refrAmt, vec2(0.002), vec2(0.998));
+      float rawRefrZ = texture2D(tOpaqueDepth, refrUv).x;
+      float refrLinearZ = rawRefrZ >= 0.9999 ? uCameraFar : -perspectiveDepthToViewZ(rawRefrZ, uCameraNear, uCameraFar);
+      float refrDepth = refrLinearZ - vViewZ;
+      if (refrDepth <= 0.015) {
+        refrUv = screenUv;
+      } else {
+        opticalDepth = mix(opticalDepth, refrDepth, 0.65);
+      }
+      refractedScene = texture2D(tOpaqueColor, refrUv).rgb;
+    }
+
+    // Physical Beer-Lambert exponential RGB attenuation (R absorbs fastest, G medium, B deepest)
+    vec3 sigma = mix(vec3(1.18, 0.44, 0.32), vec3(1.45, 0.72, 0.48), uNightFactor);
+    vec3 transmittance = exp(-sigma * clamp(opticalDepth, 0.0, 5.5));
+    vec3 shallowScatter = mix(vec3(0.09, 0.42, 0.46), vec3(0.03, 0.14, 0.24), uNightFactor);
+    vec3 deepScatter = mix(vec3(0.025, 0.14, 0.22), vec3(0.015, 0.04, 0.11), uNightFactor);
+    vec3 scatterCol = mix(shallowScatter, deepScatter, smoothstep(0.35, 1.8, verticalDepth));
+    scatterCol *= mix(uSkyColor * 0.45 + uSunColor * 0.45, uSkyColor * 0.42, uNightFactor);
+
+    // Subtle refracted seabed/bed rock caustic bands visible on shallow riverbed
+    float c1 = vnoise2(vWorldPos.xz * 1.15 - flowDir * uTime * 0.42 * flowMag);
+    float c2 = vnoise2(vWorldPos.xz * 1.95 + vec2(-flowDir.y, flowDir.x) * uTime * 0.31);
+    float caustics = smoothstep(0.72, 0.96, 1.0 - abs(c1 - c2)) * exp(-verticalDepth * 0.85) * smoothstep(0.04, 0.24, verticalDepth);
+
+    vec3 bodyCol = uHasOpaqueCopy > 0.5
+      ? refractedScene * transmittance + (scatterCol * (vec3(1.0) - transmittance) + uSunColor * caustics * 0.24 * (1.0 - uNightFactor * 0.7))
+      : mix(shallowScatter, deepScatter, smoothstep(0.15, 1.0, sdfClear));
+
+    // Schlick Fresnel reflection (F0 = 0.02)
+    float NdotV = max(dot(viewDir, waveN), 0.001);
+    float fresnel = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
+    vec3 reflColor = mix(uSkyColor * 0.88, uSunGlowColor, clamp(0.15 + pow(1.0 - NdotV, 2.0) * 0.35, 0.0, 0.55));
+    vec3 waterSurfaceCol = mix(bodyCol, reflColor, clamp(fresnel * 0.85, 0.02, 0.88));
+
+    // Specular sun glints attenuated cleanly over distance
+    vec3 halfVec = normalize(uSunDir + viewDir);
+    float specPow = mix(96.0, 28.0, 1.0 - distAtten);
+    float spec = pow(max(dot(waveN, halfVec), 0.0), specPow);
+    waterSurfaceCol += uSunColor * spec * (0.72 * distAtten + 0.14);
+
+    // Smooth shoreline feathering & depth-based alpha
+    float shoreFeather = uHasOpaqueCopy > 0.5
+      ? smoothstep(0.005, 0.14, verticalDepth)
+      : smoothstep(0.02, 0.22, sdfClear);
+    vec3 foggedSurface = applyPaintedFog(waterSurfaceCol, vWorldPos, uFogColor, uSunDir, uSunGlowColor, uFogDensity, uTime);
+
+    if (uHasOpaqueCopy > 0.5) {
+      vec3 composite = mix(origScene, foggedSurface, shoreFeather);
+      gl_FragColor = vec4(composite, shoreFeather > 0.004 ? 1.0 : 0.0);
+    } else {
+      gl_FragColor = vec4(foggedSurface, clamp(shoreFeather * (0.76 + fresnel * 0.2), 0.0, 0.95));
+    }
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    return;
+  }
+
   float flowMag = 1.0;
   if (uIsWaterfall < 0.5 && uUseFlowMap > 0.5) {
     vec2 mapUv = clamp((vWorldPos.xz - uFlowBounds.xy) * uFlowBounds.zw, vec2(0.0), vec2(1.0));
