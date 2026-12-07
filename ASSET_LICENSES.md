@@ -1,0 +1,43 @@
+# Asset Licenses & Provenance (`ASSET_LICENSES.md`)
+
+All external and project-generated models, textures, audio assets, and animation clips shipped in Verdantia are inventoried here with explicit source and license terms.
+
+---
+
+## 1. Existing 3D Models (`public/models/`)
+
+| Asset | Source / Creator | License |
+|---|---|---|
+| `fox.glb`, `stag.glb`, `deer.glb` | Quaternius (Poly.pizza `m/Bc97C66HKi`, `m/tQdzbZ1Cmw`, `m/T6Cs7tmMHJ`) | CC0 1.0 Universal (Public Domain) |
+| `stork.glb`, `parrot.glb` | `mrdoob/three.js` (`examples/models/gltf/`) | MIT License |
+| `heroes/ranger.glb`, `mage.glb`, `knight.glb`, `barbarian.glb` | Kay Lousberg — KayKit Character Pack: Adventurers | CC0 1.0 Universal (Public Domain) |
+| `heroes/traveler.glb`, `mascot.glb` | Quaternius (`Poly.pizza m/DgOCW9ZCRJ`, `m/kKtL4zvS3n`) | CC0 1.0 Universal (Public Domain) |
+| `monsters/skeleton_*.glb` | Kay Lousberg — KayKit Character Pack: Skeletons 1.0 | CC0 1.0 Universal (Public Domain) |
+| `monsters/wolf.glb`, `spider.glb`, `wasp.glb` | Quaternius — Animated Animals / Easy Enemies Pack | CC0 1.0 Universal (Public Domain) |
+| `structures/*.glb` | Quaternius / Poly.pizza (Medieval Village, Real Time Strategy, RPG Items Packs) | CC0 1.0 Universal (Public Domain) |
+| `items/*.glb` (`staff_wand.glb` from KayKit; others Quaternius) | Quaternius / Kay Lousberg | CC0 1.0 Universal (Public Domain) |
+
+---
+
+## 2. Water, Waterfall & VFX Textures (`public/textures/`)
+
+| Asset | Generator / Source | License |
+|---|---|---|
+| *(Generated per commit in `scripts/bake_water_maps.py` — logged here as added)* | — | — |
+
+---
+
+## 3. Audio Assets & Procedural Soundscapes
+
+| Asset | Source / Method | License |
+|---|---|---|
+| *(Added per commit as sound assets/buffers are introduced)* | — | — |
+
+---
+
+## 4. Animation Clips & Pose Overrides
+
+| Asset | Source / Method | License |
+|---|---|---|
+| Base hero skeletal clips (`Idle`, `Walking_A`, `Running_A`, `1H_Melee_Attack_Chop`, `Sit_Floor_Idle`, etc.) | Embedded in KayKit & Quaternius hero `.glb` files above | CC0 1.0 Universal (Public Domain) |
+| *(Additional procedural/retimed clips logged per commit as added)* | — | — |
