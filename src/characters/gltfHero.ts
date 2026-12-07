@@ -31,6 +31,7 @@ export interface HeroAnimStateInput {
   isGliding: boolean;
   isCrouching: boolean;
   isSwimming?: boolean;
+  hitStop?: boolean;
   rollTimer: number;
   slopePitch: number;
   slopeRoll: number;
@@ -184,8 +185,12 @@ export interface LoadedGltfHero {
   scaleHolder: THREE.Group;
   mixer: THREE.AnimationMixer;
   actions: Partial<Record<HeroGltfAnimKey, THREE.AnimationAction>>;
+  lowerActions: Partial<Record<'idle' | 'walk' | 'run', THREE.AnimationAction>>;
+  upperActions: Partial<Record<'chop' | 'slash' | 'cast', THREE.AnimationAction>>;
   currentKey: HeroGltfAnimKey | null;
+  currentLowerKey: 'idle' | 'walk' | 'run' | null;
   actionOverride: { key: HeroActionKey; timer: number; duration: number } | null;
+  upperActionOverride: { key: 'chop' | 'slash' | 'cast'; timer: number; duration: number } | null;
   handSocket: THREE.Object3D | null;
   toolGroup: THREE.Group;
   activeToolVisual: HeldItemVisualKind | null;
@@ -196,6 +201,62 @@ export interface LoadedGltfHero {
   triggerAction: (key: HeroActionKey, duration?: number) => void;
   setFlash: (amount: number) => void;
   dispose: () => void;
+}
+
+const KAYKIT_UPPER_BONES = new Set([
+  'spine',
+  'chest',
+  'head',
+  'upperarml',
+  'lowerarml',
+  'wristl',
+  'handl',
+  'handslotl',
+  'upperarmr',
+  'lowerarmr',
+  'wristr',
+  'handr',
+  'handslotr',
+]);
+
+const QUATERNIUS_UPPER_BONES = new Set([
+  'abdomen',
+  'torso',
+  'neck',
+  'head',
+  'shoulderl',
+  'upperarml',
+  'lowerarml',
+  'fistl',
+  'fist1l',
+  'fist2l',
+  'thumb1l',
+  'thumb2l',
+  'shoulderr',
+  'upperarmr',
+  'lowerarmr',
+  'fistr',
+  'fist1r',
+  'fist2r',
+  'thumb1r',
+  'thumb2r',
+]);
+
+function filterClipByBones(
+  clip: THREE.AnimationClip,
+  suffix: string,
+  boneSet: Set<string>,
+  keepMatches: boolean
+): THREE.AnimationClip {
+  const cloned = clip.clone();
+  cloned.name = `${clip.name}_${suffix}`;
+  cloned.tracks = cloned.tracks.filter((track) => {
+    const dotIdx = track.name.indexOf('.');
+    const rawBone = dotIdx >= 0 ? track.name.slice(0, dotIdx) : track.name;
+    const matched = boneSet.has(rawBone.toLowerCase());
+    return keepMatches ? matched : !matched;
+  });
+  return cloned;
 }
 
 function findClip(clips: THREE.AnimationClip[], names: readonly string[]): THREE.AnimationClip | undefined {
@@ -660,13 +721,26 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     death: mapClip(death, true),
   };
 
+  const isQuaternius = id === 'traveler' || id === 'mascot';
+  const upperSet = isQuaternius ? QUATERNIUS_UPPER_BONES : KAYKIT_UPPER_BONES;
+
+  const lowerActions: Partial<Record<'idle' | 'walk' | 'run', THREE.AnimationAction>> = {};
+  const upperActions: Partial<Record<'chop' | 'slash' | 'cast', THREE.AnimationAction>> = {};
+  if (PERF_FLAGS.feat_anim_chopping_contact) {
+    if (idle) lowerActions.idle = mapClip(filterClipByBones(idle, 'lower', upperSet, false));
+    if (walk) lowerActions.walk = mapClip(filterClipByBones(walk, 'lower', upperSet, false));
+    if (run) lowerActions.run = mapClip(filterClipByBones(run, 'lower', upperSet, false));
+    if (chop) upperActions.chop = mapClip(filterClipByBones(chop, 'upper', upperSet, true), true);
+    if (slash) upperActions.slash = mapClip(filterClipByBones(slash, 'upper', upperSet, true), true);
+    if (cast) upperActions.cast = mapClip(filterClipByBones(cast, 'upper', upperSet, true), true);
+  }
+
   if (actions.idle) {
     actions.idle.play();
     mixer.update(0.016);
     clone.updateMatrixWorld(true);
   }
 
-  const isQuaternius = id === 'traveler' || id === 'mascot';
   const pelvisBone = findFirstObject(clone, isQuaternius ? ['Body', 'Hips'] : ['hips', 'Hips']);
   const spineBone = findFirstObject(clone, isQuaternius ? ['Torso', 'Abdomen'] : ['chest', 'spine', 'Torso']);
   const restPelvisLocalY = pelvisBone ? pelvisBone.position.y : 0;
@@ -714,8 +788,12 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     scaleHolder,
     mixer,
     actions,
+    lowerActions,
+    upperActions,
     currentKey: actions.idle ? 'idle' : null,
+    currentLowerKey: null,
     actionOverride: null,
+    upperActionOverride: null,
     handSocket,
     toolGroup,
     get activeToolVisual() {
@@ -746,6 +824,34 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     },
     setToolVisual,
     triggerAction: (key, duration) => {
+      const useMasked =
+        PERF_FLAGS.feat_anim_chopping_contact &&
+        (key === 'chop' || key === 'slash' || key === 'cast') &&
+        upperActions[key] !== undefined;
+      if (useMasked) {
+        const maskKey = key as 'chop' | 'slash' | 'cast';
+        const upAct = upperActions[maskKey]!;
+        const targetDur = duration ?? (maskKey === 'chop' ? 0.56 : 0.46);
+        const clipDur = Math.max(0.1, upAct.getClip().duration);
+        rig.upperActionOverride = { key: maskKey, timer: targetDur, duration: targetDur };
+
+        // Pause full-body base track so lower-body IK + upper-body chop compose cleanly at full amplitude
+        if (rig.currentKey && rig.actions[rig.currentKey]) {
+          rig.actions[rig.currentKey]!.setEffectiveWeight(0);
+          rig.actions[rig.currentKey]!.stop();
+        }
+        upAct.reset().setEffectiveTimeScale(clipDur / targetDur).setEffectiveWeight(1).play();
+        const lowerKey: 'idle' | 'walk' | 'run' =
+          rig.currentKey === 'run' ? 'run' : rig.currentKey === 'walk' ? 'walk' : 'idle';
+        const lowAct = rig.lowerActions[lowerKey] ?? rig.lowerActions.idle;
+        if (lowAct) {
+          lowAct.reset().setEffectiveWeight(1).play();
+          lowAct.time = rig.locomotion.gaitPhi * Math.max(0.1, lowAct.getClip().duration);
+          rig.currentLowerKey = lowerKey;
+        }
+        return;
+      }
+
       const defDur = key === 'death' ? 1.2 : key === 'hit' ? 0.34 : key === 'pickup' ? 0.38 : 0.42;
       rig.actionOverride = { key, timer: duration ?? defDur, duration: duration ?? defDur };
       const act = rig.actions[key];
@@ -879,9 +985,59 @@ export function stepGltfHero(
     targetKey = 'walk';
   }
 
-  // Track contralateral stance phase offset per rig family (KayKit run offset +0.18, Quaternius symmetric 0)
+  // Track contralateral stance phase offset per rig family (KayKit run offset +0.18, Quaternius symmetric 0.04)
   const runPhaseOffset = loco.isQuaternius ? 0.04 : 0.18;
-  const nextAction = rig.actions[targetKey] ?? rig.actions.idle;
+  const animDt = anim.hitStop ? dt * 0.06 : dt;
+
+  if (rig.upperActionOverride) {
+    rig.upperActionOverride.timer -= animDt;
+    const upperKey = rig.upperActionOverride.key;
+    const p = 1 - Math.max(0, rig.upperActionOverride.timer / rig.upperActionOverride.duration);
+    const lowTarget: 'idle' | 'walk' | 'run' =
+      targetKey === 'run' ? 'run' : targetKey === 'walk' ? 'walk' : 'idle';
+    const lowAct = rig.lowerActions[lowTarget] ?? rig.lowerActions.idle;
+    if (lowAct) {
+      if (rig.currentLowerKey !== lowTarget) {
+        const prevLow = rig.currentLowerKey ? rig.lowerActions[rig.currentLowerKey] : undefined;
+        lowAct.reset().setEffectiveWeight(1).play();
+        if (prevLow && prevLow !== lowAct) {
+          prevLow.crossFadeTo(lowAct, 0.14, false);
+        }
+        rig.currentLowerKey = lowTarget;
+      }
+      lowAct.timeScale =
+        lowTarget === 'walk'
+          ? clamp(anim.speed / 1.9, 0.85, 1.65)
+          : lowTarget === 'run'
+            ? clamp(anim.speed / 3.95, 0.95, 1.85)
+            : 1.0;
+    }
+
+    const upAct = rig.upperActions[upperKey];
+    if (upAct) {
+      upAct.timeScale = Math.max(0.1, upAct.getClip().duration) / rig.upperActionOverride.duration;
+    }
+
+    if (rig.upperActionOverride.timer <= 0) {
+      if (upAct) upAct.stop();
+      if (rig.currentLowerKey && rig.lowerActions[rig.currentLowerKey]) {
+        rig.lowerActions[rig.currentLowerKey]!.stop();
+      }
+      rig.currentLowerKey = null;
+      rig.upperActionOverride = null;
+      const restoreAct = rig.actions[targetKey] ?? rig.actions.idle;
+      if (restoreAct) {
+        restoreAct.reset().setEffectiveWeight(1).play();
+        if (targetKey === 'walk' || targetKey === 'run') {
+          restoreAct.time = loco.gaitPhi * Math.max(0.1, restoreAct.getClip().duration);
+        }
+        rig.currentKey = targetKey;
+      }
+    }
+    rig.locomotion.leanPitch = Math.sin(p * Math.PI) * (upperKey === 'chop' ? 0.14 : 0.08);
+  }
+
+  const nextAction = !rig.upperActionOverride ? (rig.actions[targetKey] ?? rig.actions.idle) : undefined;
   if (nextAction) {
     if (rig.currentKey !== targetKey) {
       const prevAction = rig.currentKey ? rig.actions[rig.currentKey] : undefined;
@@ -934,7 +1090,7 @@ export function stepGltfHero(
     loco.lastAppliedFootDeltaR.set(0, 0, 0);
   }
 
-  rig.mixer.update(dt);
+  rig.mixer.update(animDt);
 
   // Secondary momentum lean: forward pitch on acceleration, banking inward during sharp turns
   const accelHoriz = (anim.speed - loco.prevSpeed) / Math.max(0.008, dt);
@@ -943,8 +1099,9 @@ export function stepGltfHero(
   loco.prevYaw = heroYaw;
   const turnRate = yawDelta / Math.max(0.008, dt);
 
-  const desiredLeanPitch =
-    anim.grounded && !anim.isSwimming && anim.rollTimer <= 0
+  const desiredLeanPitch = rig.upperActionOverride
+    ? loco.leanPitch
+    : anim.grounded && !anim.isSwimming && anim.rollTimer <= 0
       ? clamp(accelHoriz * 0.012 + (targetKey === 'run' ? 0.085 : 0.025) * clamp(anim.speed / 7.2, 0, 1), -0.10, 0.16)
       : 0;
   const desiredBankRoll =
@@ -958,9 +1115,12 @@ export function stepGltfHero(
   rig.mount.rotation.z = loco.bankRoll;
 
   // Update normalized cyclic phase + trigger footsteps on true stance transitions
-  if ((targetKey === 'walk' || targetKey === 'run') && nextAction) {
-    const clipDur = Math.max(0.1, nextAction.getClip().duration);
-    loco.gaitPhi = (((nextAction.time / clipDur) % 1) + 1) % 1;
+  const activeLocoAct = rig.upperActionOverride
+    ? (rig.currentLowerKey ? rig.lowerActions[rig.currentLowerKey] : undefined)
+    : nextAction;
+  if ((targetKey === 'walk' || targetKey === 'run') && activeLocoAct) {
+    const clipDur = Math.max(0.1, activeLocoAct.getClip().duration);
+    loco.gaitPhi = (((activeLocoAct.time / clipDur) % 1) + 1) % 1;
   }
 
   const shouldIK =

@@ -87,14 +87,18 @@ void main() {
     }
   }
 
-  // Interactive tree shake impulse when pressing E or charging into trunks
+  // Interactive tree shake impulse when chopping, pressing E or charging into trunks
   if (uShakeStrength > 0.001 && localY > 0.35) {
     float shakeDist = length(instOrigin.xz - uShakePos.xz);
     float shakeMask = (1.0 - smoothstep(1.8, 9.5, shakeDist)) * smoothstep(0.35, 3.2, localY);
     if (shakeMask > 0.001) {
-      float vib = sin(uTime * 26.0 + instOrigin.x) * uShakeStrength * shakeMask * 0.22;
-      worldPosition.x += vib;
-      worldPosition.z += cos(uTime * 23.0 + instOrigin.z) * uShakeStrength * shakeMask * 0.18;
+      vec2 awayVec = instOrigin.xz - uHeroPos.xz;
+      float awayLen = length(awayVec);
+      vec2 awayDir = awayLen > 0.05 ? awayVec / awayLen : vec2(1.0, 0.0);
+      float leanAway = pow(min(1.0, uShakeStrength), 1.4) * 0.28;
+      float vibX = sin(uTime * 28.0 + instOrigin.x) * uShakeStrength * 0.22;
+      float vibZ = cos(uTime * 25.0 + instOrigin.z) * uShakeStrength * 0.18;
+      worldPosition.xz += (awayDir * leanAway + vec2(vibX, vibZ)) * shakeMask;
     }
   }
 

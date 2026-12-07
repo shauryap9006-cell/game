@@ -23,6 +23,7 @@ export interface PerfFlags {
   feat_waterfall_multilayer_mist: boolean;
   feat_water_positional_audio: boolean;
   feat_anim_locomotion_ik: boolean;
+  feat_anim_chopping_contact: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -42,6 +43,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   feat_waterfall_multilayer_mist: true,
   feat_water_positional_audio: true,
   feat_anim_locomotion_ik: true,
+  feat_anim_chopping_contact: true,
 };
 
 function resolveFlags(): PerfFlags {

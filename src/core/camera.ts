@@ -28,6 +28,8 @@ export class CameraRig {
   private currentDistance = 6.8;
   private currentFov = 54;
   private walkBobPhase = 0;
+  private impulseAmp = 0;
+  private impulsePhase = 0;
 
   // Smooth title flyover timer
   private flyoverTime = 0;
@@ -76,6 +78,10 @@ export class CameraRig {
     if (this.smoothedPos.y < minGroundY) this.smoothedPos.y = minGroundY;
 
     this.camera.position.copy(this.smoothedPos);
+    if (this.impulseAmp > 0.002) {
+      this.camera.position.y += Math.sin(this.impulsePhase) * this.impulseAmp;
+      this.camera.position.x += Math.cos(this.impulsePhase * 0.7) * this.impulseAmp * 0.55;
+    }
     this.camera.lookAt(this.smoothedTarget);
   }
 
@@ -135,6 +141,8 @@ export class CameraRig {
     if (zoomDelta !== 0) {
       this.targetDistance = clamp(this.targetDistance + zoomDelta * 0.65, 3.6, 13.5);
     }
+    this.impulseAmp = damp(this.impulseAmp, 0, 18.0, dt);
+    this.impulsePhase += dt * 42.0;
 
     // Gentle camera walk sway when moving on the ground
     const speedNorm = clamp(heroSpeed / 8.0, 0, 1);
@@ -213,6 +221,10 @@ export class CameraRig {
     );
 
     this.camera.position.copy(this.smoothedPos);
+    if (this.impulseAmp > 0.002) {
+      this.camera.position.y += Math.sin(this.impulsePhase) * this.impulseAmp;
+      this.camera.position.x += Math.cos(this.impulsePhase * 0.7) * this.impulseAmp * 0.55;
+    }
     this.camera.lookAt(this.smoothedTarget);
 
     // Subtle FOV widening when sprinting or gliding for exhilarating sense of speed
@@ -222,6 +234,10 @@ export class CameraRig {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }
+  }
+
+  public addImpulse(strength = 0.12): void {
+    this.impulseAmp = Math.min(0.28, this.impulseAmp + strength);
   }
 
   public enterPhotoMode(): void {

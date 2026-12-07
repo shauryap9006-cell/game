@@ -96,6 +96,12 @@ export class GameEngine {
   private activeBlueprint: BlueprintKind = 'cottage';
   private dayCount = 1;
   private attackCooldown = 0;
+  private hitStopTimer = 0;
+  private pendingSwing: {
+    kind: 'chop' | 'slash';
+    timer: number;
+    dayFloat: number;
+  } | null = null;
   private dodgeCooldown = 0;
   private dodgeIframes = 0;
 
@@ -985,8 +991,18 @@ export class GameEngine {
   private stepPlaying(dt: number, inp: ReturnType<InputManager['poll']>): void {
     this.simTime += dt;
     this.attackCooldown = Math.max(0, this.attackCooldown - dt);
+    this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
     this.dodgeCooldown = Math.max(0, this.dodgeCooldown - dt);
     this.dodgeIframes = Math.max(0, this.dodgeIframes - dt);
+
+    if (this.pendingSwing && this.hitStopTimer <= 0) {
+      this.pendingSwing.timer -= dt;
+      if (this.pendingSwing.timer <= 0) {
+        const sw = this.pendingSwing;
+        this.pendingSwing = null;
+        this.resolveSwingImpact(sw.kind, sw.dayFloat);
+      }
+    }
 
     const dayFloat = this.dayCount + this.settings.timeOfDay / 24;
     const stNow = this.controller.state;
@@ -1061,40 +1077,56 @@ export class GameEngine {
         }
       } else if (this.activeSlot === 2) {
         this.attackCooldown = 0.46;
-        this.world.hero.triggerAction('slash', 0.42);
-        this.sound.playScytheSwish();
-        const cut = this.world.harvesting.scytheGrass(stNow.x, stNow.z, stNow.yaw, dayFloat);
-        const dmg = Math.round(20 * this.inventory.attackDamageMultiplier);
-        const hits = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 3.0, dmg, true);
-        if (hits > 0) this.sound.playAxeChop();
-        else if (cut > 0) this.callbacks.onToast('Cut lush meadow grass into Thatch bundles!');
-      } else {
-        this.attackCooldown = 0.44;
-        this.world.hero.triggerAction('chop', 0.42);
-        const dmg = Math.round(32 * this.inventory.attackDamageMultiplier);
-        const hitMobs = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 2.5, dmg, false);
-        if (hitMobs > 0) {
-          this.sound.playAxeChop();
+        if (PERF_FLAGS.feat_anim_chopping_contact) {
+          this.world.hero.triggerAction('slash', 0.46);
+          this.sound.playScytheSwish();
+          this.pendingSwing = { kind: 'slash', timer: 0.22, dayFloat };
         } else {
-          const chopPower = this.inventory.chopBonus || this.inventory.bladeTier > 0 ? 1.5 : 1.0;
-          const chopRes = this.world.harvesting.chopNearestTreeOrRock(
-            stNow.x,
-            stNow.z,
-            stNow.yaw,
-            chopPower,
-            dayFloat,
-            this.shared
-          );
-          if (chopRes.hit) {
+          this.world.hero.triggerAction('slash', 0.42);
+          this.sound.playScytheSwish();
+          const cut = this.world.harvesting.scytheGrass(stNow.x, stNow.z, stNow.yaw, dayFloat);
+          const dmg = Math.round(20 * this.inventory.attackDamageMultiplier);
+          const hits = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 3.0, dmg, true);
+          if (hits > 0) this.sound.playAxeChop();
+          else if (cut > 0) this.callbacks.onToast('Cut lush meadow grass into Thatch bundles!');
+        }
+      } else {
+        this.attackCooldown = 0.56;
+        if (PERF_FLAGS.feat_anim_chopping_contact) {
+          const nearTr = this.world.findNearestShakeableTree(stNow.x, stNow.z);
+          if (nearTr && Math.hypot(nearTr.x - stNow.x, nearTr.z - stNow.z) < nearTr.radius + 2.8) {
+            stNow.yaw = Math.atan2(-(nearTr.x - stNow.x), -(nearTr.z - stNow.z));
+          }
+          this.world.hero.triggerAction('chop', 0.56);
+          this.sound.playScytheSwish();
+          this.pendingSwing = { kind: 'chop', timer: 0.34, dayFloat };
+        } else {
+          this.world.hero.triggerAction('chop', 0.42);
+          const dmg = Math.round(32 * this.inventory.attackDamageMultiplier);
+          const hitMobs = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 2.5, dmg, false);
+          if (hitMobs > 0) {
             this.sound.playAxeChop();
-            if (chopRes.felled) {
-              this.world.syncObstacleRadiiForFelledTrees();
-            }
-            if (chopRes.label) {
-              this.callbacks.onToast(chopRes.label);
-            }
           } else {
-            this.sound.playScytheSwish();
+            const chopPower = this.inventory.chopBonus || this.inventory.bladeTier > 0 ? 1.5 : 1.0;
+            const chopRes = this.world.harvesting.chopNearestTreeOrRock(
+              stNow.x,
+              stNow.z,
+              stNow.yaw,
+              chopPower,
+              dayFloat,
+              this.shared
+            );
+            if (chopRes.hit) {
+              this.sound.playAxeChop();
+              if (chopRes.felled) {
+                this.world.syncObstacleRadiiForFelledTrees();
+              }
+              if (chopRes.label) {
+                this.callbacks.onToast(chopRes.label);
+              }
+            } else {
+              this.sound.playScytheSwish();
+            }
           }
         }
       }
@@ -1283,6 +1315,7 @@ export class GameEngine {
         isGliding: st.isGliding,
         isCrouching: st.isCrouching,
         isSwimming: st.isSwimming,
+        hitStop: this.hitStopTimer > 0,
         rollTimer: st.rollTimer,
         slopePitch: st.slopePitch,
         slopeRoll: st.slopeRoll,
@@ -1461,6 +1494,53 @@ export class GameEngine {
       }
     }
   };
+
+  private resolveSwingImpact(kind: 'chop' | 'slash', dayFloat: number): void {
+    const stNow = this.controller.state;
+    if (kind === 'slash') {
+      const cut = this.world.harvesting.scytheGrass(stNow.x, stNow.z, stNow.yaw, dayFloat);
+      const dmg = Math.round(20 * this.inventory.attackDamageMultiplier);
+      const hits = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 3.0, dmg, true);
+      if (hits > 0) {
+        this.sound.playAxeChop(false);
+        this.hitStopTimer = 0.032;
+        this.cameraRig.addImpulse(0.09);
+      } else if (cut > 0) {
+        this.callbacks.onToast('Cut lush meadow grass into Thatch bundles!');
+      }
+      return;
+    }
+
+    const dmg = Math.round(32 * this.inventory.attackDamageMultiplier);
+    const hitMobs = this.world.monsters.handleHeroMeleeSwing(stNow.x, stNow.z, stNow.yaw, 2.5, dmg, false);
+    if (hitMobs > 0) {
+      this.sound.playAxeChop(false);
+      this.hitStopTimer = 0.038;
+      this.cameraRig.addImpulse(0.12);
+      return;
+    }
+
+    const chopPower = this.inventory.chopBonus || this.inventory.bladeTier > 0 ? 1.5 : 1.0;
+    const chopRes = this.world.harvesting.chopNearestTreeOrRock(
+      stNow.x,
+      stNow.z,
+      stNow.yaw,
+      chopPower,
+      dayFloat,
+      this.shared
+    );
+    if (chopRes.hit) {
+      this.sound.playAxeChop(chopRes.felled);
+      this.hitStopTimer = chopRes.felled ? 0.048 : 0.038;
+      this.cameraRig.addImpulse(chopRes.felled ? 0.20 : 0.12);
+      if (chopRes.felled) {
+        this.world.syncObstacleRadiiForFelledTrees();
+      }
+      if (chopRes.label) {
+        this.callbacks.onToast(chopRes.label);
+      }
+    }
+  }
 
   private syncWaterGraphics(): void {
     if (!this.world || !PERF_FLAGS.feat_water_reflections_foam_wakes) return;

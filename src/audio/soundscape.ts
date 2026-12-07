@@ -623,8 +623,32 @@ export class ForestSoundscape {
     osc.stop(now + dur + 0.02);
   }
 
-  public playAxeChop(): void {
+  public playAxeChop(felled = false): void {
     this.playShortTone('triangle', 190, 68, 0.14, 0.24);
+    if (!PERF_FLAGS.feat_anim_chopping_contact || !this.ctx || !this.noiseBuffer || this.muted || this.ctx.state !== 'running') {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const bus = this.worldBus ?? this.masterGain;
+    if (!bus) return;
+    // Crisp percussive wood crack on impact + deep timber split creak if tree felled
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.playbackRate.value = felled ? 0.78 : 1.15;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(felled ? 520 : 1280, now);
+    filter.frequency.exponentialRampToValueAtTime(felled ? 160 : 420, now + (felled ? 0.42 : 0.14));
+    filter.Q.value = 1.6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(felled ? 0.34 : 0.22, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, now + (felled ? 0.46 : 0.16));
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(bus);
+    this.cleanupAfterEnd(src, filter, g);
+    src.start(now, Math.random() * 1.4, felled ? 0.48 : 0.18);
   }
 
   public playScytheSwish(): void {
