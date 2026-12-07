@@ -16,6 +16,7 @@ export interface PerfFlags {
   opt_dirty_uploads_anim_warmup: boolean;
   opt_ktx2_asset_cache: boolean;
   opt_governor_ui_audio: boolean;
+  feat_water_scene_copy: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -28,6 +29,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_dirty_uploads_anim_warmup: true,
   opt_ktx2_asset_cache: true,
   opt_governor_ui_audio: true,
+  feat_water_scene_copy: true,
 };
 
 function resolveFlags(): PerfFlags {

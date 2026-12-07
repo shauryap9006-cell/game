@@ -23,7 +23,7 @@ All external and project-generated models, textures, audio assets, and animation
 
 | Asset | Generator / Source | License |
 |---|---|---|
-| *(Generated per commit in `scripts/bake_water_maps.py` — logged here as added)* | — | — |
+| `public/textures/water/river_flow_sdf.png` | CPU-baked offline (`scripts/bake_water_maps.py`, spline tangent + obstacle SDF) | CC0 1.0 Universal / Project-Original |
 
 ---
 

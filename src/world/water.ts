@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { PERF_FLAGS } from '../core/perfFlags';
+import { WATER_RENDER_LAYER, WaterSharedTargets } from '../core/postprocess';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { WATER_FRAGMENT_SHADER, WATER_VERTEX_SHADER } from '../shaders/water.glsl';
@@ -57,13 +58,31 @@ export class PaintedWaterSystem {
   private readonly koiList: KoiMeta[] = [];
   private rowboatGroup: THREE.Group | null = null;
   private readonly waterfallMeshes: THREE.Mesh[] = [];
+  private readonly waterMaterials: THREE.ShaderMaterial[] = [];
   private readonly _dummy = new THREE.Object3D();
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
+    const fallbackFlow = this.bag.add(
+      new THREE.DataTexture(new Uint8Array([128, 255, 140, 255]), 1, 1, THREE.RGBAFormat)
+    );
+    fallbackFlow.flipY = false;
+    fallbackFlow.colorSpace = THREE.NoColorSpace;
+    fallbackFlow.needsUpdate = true;
+
+    const flowBounds = new THREE.Vector4(-20.0, -45.0, 1.0 / 330.0, 1.0 / 370.0);
     const waterMat = this.bag.add(
       new THREE.ShaderMaterial({
         uniforms: {
           uImpastoMap: { value: brushes.impastoMap },
+          tFlowSdfMap: { value: fallbackFlow },
+          tOpaqueColor: { value: null },
+          tOpaqueDepth: { value: null },
+          uFlowBounds: { value: flowBounds },
+          uScreenSize: { value: new THREE.Vector2(1280, 720) },
+          uCameraNear: { value: 0.15 },
+          uCameraFar: { value: 1050.0 },
+          uHasOpaqueCopy: { value: 0.0 },
+          uUseFlowMap: { value: PERF_FLAGS.feat_water_scene_copy ? 1.0 : 0.0 },
           uTime: shared.uTime,
           uFlowSpeed: { value: 1.15 },
           uIsWaterfall: { value: 0.0 },
@@ -83,6 +102,7 @@ export class PaintedWaterSystem {
     );
     const lakeMat = this.bag.add(waterMat.clone());
     lakeMat.uniforms.uFlowSpeed.value = 0.24;
+    lakeMat.uniforms.uFlowBounds.value = flowBounds;
     lakeMat.uniforms.uTime = shared.uTime;
     lakeMat.uniforms.uSunDir = shared.uSunDir;
     lakeMat.uniforms.uSunColor = shared.uSunColor;
@@ -91,28 +111,61 @@ export class PaintedWaterSystem {
     lakeMat.uniforms.uSunGlowColor = shared.uSunGlowColor;
     lakeMat.uniforms.uFogDensity = shared.uFogDensity;
     lakeMat.uniforms.uNightFactor = shared.uNightFactor;
+    this.waterMaterials.push(waterMat, lakeMat);
 
-    // Curved stream extending from Whispering Falls (-110) through southeast delta (+340)
-    const streamGeo = this.bag.add(new THREE.PlaneGeometry(78, 450, 56, 180));
+    if (PERF_FLAGS.feat_water_scene_copy && typeof window !== 'undefined') {
+      const texLoader = new THREE.TextureLoader();
+      texLoader.load('/textures/water/river_flow_sdf.png', (tex) => {
+        tex.flipY = false;
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.minFilter = THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = false;
+        tex.needsUpdate = true;
+        this.bag.add(tex);
+        for (const m of this.waterMaterials) {
+          m.uniforms.tFlowSdfMap.value = tex;
+        }
+      });
+    }
+
+    // Spline-aligned stream ribbon: channel-fitted on narrow bends, widened smoothly around Whispering Pond
+    const streamGeo = this.bag.add(
+      PERF_FLAGS.feat_water_scene_copy
+        ? new THREE.PlaneGeometry(1.0, 356.0, 48, 240)
+        : new THREE.PlaneGeometry(78, 450, 56, 180)
+    );
     streamGeo.rotateX(-Math.PI / 2);
     const pos = streamGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < pos.count; i++) {
-      const lx = pos.getX(i);
-      const lz = pos.getZ(i) + 115; // spans -110..+340
+      const uNorm = pos.getX(i);
+      const rawZ = pos.getZ(i);
+      const lz = PERF_FLAGS.feat_water_scene_copy ? rawZ + 142.0 : rawZ + 115.0; // [-36..+320] when enabled
       const centerX = getStreamCenterX(lz);
-      pos.setXYZ(i, centerX + lx, WATER_LEVEL, lz);
+      let worldX = centerX + uNorm;
+      if (PERF_FLAGS.feat_water_scene_copy) {
+        // Widen smoothly around Whispering Pond (20..62 around z=-18) so the entire pond + stream fit seamlessly
+        const pondWiden = Math.exp(-Math.pow((lz + 18.0) / 16.0, 2.0));
+        const halfWidth = 17.5 + pondWiden * 14.5;
+        worldX = centerX + uNorm * halfWidth * 2.0 - pondWiden * 4.5;
+      }
+      pos.setXYZ(i, worldX, WATER_LEVEL, lz);
     }
     streamGeo.computeVertexNormals();
     const waterMesh = new THREE.Mesh(streamGeo, waterMat);
     waterMesh.renderOrder = 2;
+    if (PERF_FLAGS.feat_water_scene_copy) waterMesh.layers.set(WATER_RENDER_LAYER);
     this.group.add(waterMesh);
 
     // Wide painted Mirror Lake sheet surrounding Sakura Sanctuary Island
-    const lakeGeo = this.bag.add(new THREE.CircleGeometry(66, 64));
+    const lakeGeo = this.bag.add(new THREE.CircleGeometry(66, PERF_FLAGS.feat_water_scene_copy ? 72 : 64));
     lakeGeo.rotateX(-Math.PI / 2);
     const lakeMesh = new THREE.Mesh(lakeGeo, lakeMat);
     lakeMesh.position.set(LAKE_CENTER_X, WATER_LEVEL + 0.004, LAKE_CENTER_Z);
     lakeMesh.renderOrder = 2;
+    if (PERF_FLAGS.feat_water_scene_copy) lakeMesh.layers.set(WATER_RENDER_LAYER);
     this.group.add(lakeMesh);
 
     this.buildWaterfallAmphitheater(shared, brushes);
@@ -143,6 +196,7 @@ export class PaintedWaterSystem {
       this.splashSprites.frustumCulled = false;
     }
     this.splashSprites.renderOrder = 5;
+    if (PERF_FLAGS.feat_water_scene_copy) this.splashSprites.layers.set(WATER_RENDER_LAYER);
     for (let i = 0; i < puffCount; i++) {
       this.splashMeta.push({
         baseAngle: (i / puffCount) * Math.PI * 2,
@@ -152,6 +206,11 @@ export class PaintedWaterSystem {
       });
     }
     this.group.add(this.splashSprites);
+
+    if (PERF_FLAGS.feat_water_scene_copy) {
+      for (const wf of this.waterfallMeshes) wf.layers.set(WATER_RENDER_LAYER);
+      for (const rp of this.ripples) rp.mesh.layers.set(WATER_RENDER_LAYER);
+    }
 
     if (PERF_FLAGS.opt_draw_batching_culling) {
       const skipNodes = new Set<THREE.Object3D>([waterMesh, lakeMesh, this.splashSprites]);
@@ -824,6 +883,17 @@ export class PaintedWaterSystem {
     }
     this.koiInst = inst;
     this.group.add(inst);
+  }
+
+  public setSharedWaterTargets(targets: WaterSharedTargets): void {
+    for (const m of this.waterMaterials) {
+      m.uniforms.tOpaqueColor = targets.tOpaqueColor;
+      m.uniforms.tOpaqueDepth = targets.tOpaqueDepth;
+      m.uniforms.uScreenSize = targets.uScreenSize;
+      m.uniforms.uCameraNear = targets.uCameraNear;
+      m.uniforms.uCameraFar = targets.uCameraFar;
+      m.uniforms.uHasOpaqueCopy = targets.uHasOpaqueCopy;
+    }
   }
 
   public update(time: number, cameraPos: THREE.Vector3): void {

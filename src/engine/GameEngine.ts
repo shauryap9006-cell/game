@@ -11,7 +11,7 @@ import {
   installBenchRandomSeed,
   isBenchRequested,
 } from '../bench/perfHarness';
-import { PainterlyPostPipeline } from '../core/postprocess';
+import { PainterlyPostPipeline, WATER_RENDER_LAYER } from '../core/postprocess';
 import { PERF_FLAGS } from '../core/perfFlags';
 import {
   BIOME_LABELS,
@@ -173,6 +173,9 @@ export class GameEngine {
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2('#b4dce6', 0.0052);
     this.cameraRig = new CameraRig(width / height);
+    if (PERF_FLAGS.feat_water_scene_copy) {
+      this.cameraRig.camera.layers.enable(WATER_RENDER_LAYER);
+    }
 
     this.shared = {
       uTime: { value: 0 },
@@ -244,6 +247,9 @@ export class GameEngine {
       width,
       height
     );
+    if (PERF_FLAGS.feat_water_scene_copy) {
+      this.world.water.setSharedWaterTargets(this.post.waterTargets);
+    }
     this.applySettings(this.settings);
 
     if (!this.isSoftwareGl) {

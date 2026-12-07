@@ -167,6 +167,7 @@ export class SkyAndLighting {
     this.sunLight = new THREE.DirectionalLight(0xfff1cc, 1.6);
     this.sunLight.position.set(45, 72, 32);
     this.sunLight.castShadow = !isSoftwareGl;
+    this.sunLight.layers.enable(2);
     const shadowRes = isSoftwareGl ? 1024 : 2048;
     this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     const d = 38;
@@ -183,6 +184,7 @@ export class SkyAndLighting {
 
     // Cool sky / warm mossy ground hemisphere fill (no flat white ambient!)
     this.hemiLight = new THREE.HemisphereLight(0x8ec7f0, 0x3b4d3f, 0.85);
+    this.hemiLight.layers.enable(2);
     scene.add(this.hemiLight);
 
     // Painted Sky Dome surrounding the expanded 1.2km valley
