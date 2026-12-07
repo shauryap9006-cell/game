@@ -79,6 +79,19 @@ export interface StashedBuildingHud {
   sanctuaryRadius: number;
 }
 
+export type SitPhase = 'none' | 'approach' | 'align' | 'sitDown' | 'sitIdle' | 'standUp';
+
+export interface SmartSeatAnchor {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  seatHeightY: number;
+  facingYaw: number;
+  kind: 'bench' | 'log' | 'pier' | 'step';
+}
+
 export interface HudSnapshot {
   headingDeg: number; // 0 = N, 90 = E, 180 = S, 270 = W
   timeOfDay: number; // 0..24

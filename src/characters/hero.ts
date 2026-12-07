@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { HeldItemVisualKind, HeroId } from '../core/types';
 import { clamp, damp } from '../utils/random';
 import {
@@ -147,13 +148,14 @@ export class HeroCharacter {
       });
   }
 
-  public getLoadedHeroAudit(): Array<{ id: HeroId; groundMinY: number; clips: string[] }> {
-    const out: Array<{ id: HeroId; groundMinY: number; clips: string[] }> = [];
+  public getLoadedHeroAudit(): Array<{ id: HeroId; groundMinY: number; clips: string[]; maxRecentSlideM: number }> {
+    const out: Array<{ id: HeroId; groundMinY: number; clips: string[]; maxRecentSlideM: number }> = [];
     for (const [id, rig] of this.gltfHeroes) {
       out.push({
         id,
         groundMinY: rig.groundMinY,
         clips: Object.keys(rig.actions),
+        maxRecentSlideM: Math.round(rig.locomotion.maxRecentSlideM * 10000) / 10000,
       });
     }
     return out;
@@ -199,16 +201,22 @@ export class HeroCharacter {
 
     if (!this.activeGltfHero) return false;
 
-    this.gltfHeroGroup.scale.set(squashXZ, this.squashY * (anim.isCrouching ? 0.86 : 1.0), squashXZ);
+    const isSitting = PERF_FLAGS.feat_anim_smart_sitting && anim.sitPhase !== undefined && anim.sitPhase !== 'none';
+    const crouchScale = anim.isCrouching && !isSitting ? 0.86 : 1.0;
+    this.gltfHeroGroup.scale.set(squashXZ, this.squashY * crouchScale, squashXZ);
     this.gltfHeroGroup.rotation.x = damp(
       this.gltfHeroGroup.rotation.x,
-      anim.isGliding ? -0.18 : anim.slopePitch * 0.28,
+      isSitting ? 0 : anim.isGliding ? -0.18 : anim.slopePitch * 0.28,
       10,
       dt
     );
-    this.gltfHeroGroup.rotation.z = damp(this.gltfHeroGroup.rotation.z, anim.slopeRoll * 0.24, 10, dt);
+    this.gltfHeroGroup.rotation.z = damp(this.gltfHeroGroup.rotation.z, isSitting ? 0 : anim.slopeRoll * 0.24, 10, dt);
 
-    stepGltfHero(this.activeGltfHero, dt, anim);
+    stepGltfHero(this.activeGltfHero, dt, anim, pos, yaw);
+
+    if (PERF_FLAGS.feat_anim_locomotion_ik) {
+      return this.activeGltfHero.locomotion.pendingFootstep;
+    }
 
     let footstep = false;
     if (anim.grounded && !anim.isSwimming && anim.speed > 0.25) {

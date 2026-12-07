@@ -407,7 +407,21 @@ export class HarvestingSystem {
       bestTree.hp = curHp - damage;
       shared.uShakePos.value.set(bestTree.x, bestTree.y, bestTree.z);
       shared.uShakeStrength.value = 1.0;
-      this.vfx.spawnMagicBurst(bestTree.x, bestTree.y + 1.4, bestTree.z, 0xa8f084, 12, 3.2);
+
+      if (PERF_FLAGS.feat_anim_chopping_contact) {
+        const hitDx = bestTree.x - hx;
+        const hitDz = bestTree.z - hz;
+        const hitLen = Math.hypot(hitDx, hitDz) || 1;
+        const nX = -hitDx / hitLen;
+        const nZ = -hitDz / hitLen;
+        const contactX = bestTree.x + nX * (bestTree.radius * 0.9);
+        const contactZ = bestTree.z + nZ * (bestTree.radius * 0.9);
+        // Directional bark-chip splatter from axe contact point + canopy leaf rustle burst
+        this.vfx.spawnMagicBurst(contactX, bestTree.y + 1.05, contactZ, 0xd49a58, 16, 4.2);
+        this.vfx.spawnMagicBurst(bestTree.x, bestTree.y + 3.2, bestTree.z, 0x8de874, 10, 4.5);
+      } else {
+        this.vfx.spawnMagicBurst(bestTree.x, bestTree.y + 1.4, bestTree.z, 0xa8f084, 12, 3.2);
+      }
 
       if (bestTree.hp <= 0) {
         bestTree.felled = true;
@@ -455,7 +469,7 @@ export class HarvestingSystem {
             dirX: dx,
             dirZ: dz,
             age: 0,
-            duration: 0.95,
+            duration: PERF_FLAGS.feat_anim_chopping_contact ? 1.28 : 0.95,
             finished: false,
           });
         } else {
@@ -491,12 +505,25 @@ export class HarvestingSystem {
     dayFloat: number,
     onCollect: (kind: DropVisualKind, amount: number) => void
   ): void {
-    // 1. Tip over felling trees physically & burst into rollable Timber Logs upon impact
+    // 1. Tip over felling trees with gravity angular acceleration + trunk bounce before log shatter
     for (let i = this.fallingTrunks.length - 1; i >= 0; i--) {
       const f = this.fallingTrunks[i];
       f.age += dt;
       const t = Math.min(1, f.age / f.duration);
-      const angle = (t * t) * (Math.PI * 0.47);
+      let angle: number;
+      if (PERF_FLAGS.feat_anim_chopping_contact) {
+        if (t < 0.84) {
+          const ft = t / 0.84;
+          // Gravity angular acceleration (creaking hinge release -> fast swing into ground)
+          angle = (ft * ft * ft * 0.72 + ft * ft * 0.28) * (Math.PI * 0.485);
+        } else {
+          // Ground impact damped bounce (+0.038 rad rebound settling cleanly onto earth)
+          const bt = (t - 0.84) / 0.16;
+          angle = (Math.PI * 0.485) - Math.sin(bt * Math.PI) * (1 - bt) * 0.045;
+        }
+      } else {
+        angle = (t * t) * (Math.PI * 0.47);
+      }
       // Tilt around horizontal axis perpendicular to fall direction
       _fallAxis.set(f.dirZ, 0, -f.dirX).normalize();
       f.mesh.setRotationFromAxisAngle(_fallAxis, angle);

@@ -28,6 +28,8 @@ export class CameraRig {
   private currentDistance = 6.8;
   private currentFov = 54;
   private walkBobPhase = 0;
+  private impulseAmp = 0;
+  private impulsePhase = 0;
 
   // Smooth title flyover timer
   private flyoverTime = 0;
@@ -76,6 +78,10 @@ export class CameraRig {
     if (this.smoothedPos.y < minGroundY) this.smoothedPos.y = minGroundY;
 
     this.camera.position.copy(this.smoothedPos);
+    if (this.impulseAmp > 0.002) {
+      this.camera.position.y += Math.sin(this.impulsePhase) * this.impulseAmp;
+      this.camera.position.x += Math.cos(this.impulsePhase * 0.7) * this.impulseAmp * 0.55;
+    }
     this.camera.lookAt(this.smoothedTarget);
   }
 
@@ -129,11 +135,14 @@ export class CameraRig {
   ): void {
     const sens = 0.0026;
     this.yaw -= lookDeltaX * sens;
-    this.pitch = clamp(this.pitch + lookDeltaY * sens, -0.18, 1.15);
+    const minPitch = PERF_FLAGS.feat_water_wetness_underwater ? -0.44 : -0.18;
+    this.pitch = clamp(this.pitch + lookDeltaY * sens, minPitch, 1.15);
 
     if (zoomDelta !== 0) {
       this.targetDistance = clamp(this.targetDistance + zoomDelta * 0.65, 3.6, 13.5);
     }
+    this.impulseAmp = damp(this.impulseAmp, 0, 18.0, dt);
+    this.impulsePhase += dt * 42.0;
 
     // Gentle camera walk sway when moving on the ground
     const speedNorm = clamp(heroSpeed / 8.0, 0, 1);
@@ -157,6 +166,7 @@ export class CameraRig {
 
     // Check terrain and nearby tree trunk clearance along the camera arm
     let allowedDist = this.targetDistance;
+    const groundClear = PERF_FLAGS.feat_water_wetness_underwater ? 0.45 : 0.65;
 
     // 1. Sample 6 points along the camera ray for terrain clearance
     for (let s = 1; s <= 6; s++) {
@@ -164,7 +174,7 @@ export class CameraRig {
       const sx = this.smoothedTarget.x + _rayDir.x * d;
       const sy = this.smoothedTarget.y + _rayDir.y * d;
       const sz = this.smoothedTarget.z + _rayDir.z * d;
-      const terrainY = getTerrainHeight(sx, sz) + 0.65;
+      const terrainY = getTerrainHeight(sx, sz) + groundClear;
       if (sy < terrainY) {
         allowedDist = Math.min(allowedDist, Math.max(2.6, d - 0.5));
         break;
@@ -198,7 +208,8 @@ export class CameraRig {
     this.currentDistance = damp(this.currentDistance, allowedDist, distLambda, dt);
 
     _desiredPos.copy(this.smoothedTarget).addScaledVector(_rayDir, this.currentDistance);
-    const groundFloor = getTerrainHeight(_desiredPos.x, _desiredPos.z) + 0.68;
+    const floorOffset = PERF_FLAGS.feat_water_wetness_underwater ? 0.45 : 0.68;
+    const groundFloor = getTerrainHeight(_desiredPos.x, _desiredPos.z) + floorOffset;
     if (_desiredPos.y < groundFloor) {
       _desiredPos.y = groundFloor;
     }
@@ -210,6 +221,10 @@ export class CameraRig {
     );
 
     this.camera.position.copy(this.smoothedPos);
+    if (this.impulseAmp > 0.002) {
+      this.camera.position.y += Math.sin(this.impulsePhase) * this.impulseAmp;
+      this.camera.position.x += Math.cos(this.impulsePhase * 0.7) * this.impulseAmp * 0.55;
+    }
     this.camera.lookAt(this.smoothedTarget);
 
     // Subtle FOV widening when sprinting or gliding for exhilarating sense of speed
@@ -219,6 +234,10 @@ export class CameraRig {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }
+  }
+
+  public addImpulse(strength = 0.12): void {
+    this.impulseAmp = Math.min(0.28, this.impulseAmp + strength);
   }
 
   public enterPhotoMode(): void {
@@ -239,9 +258,10 @@ export class CameraRig {
     relativeToTerrain = false
   ): void {
     const camGround = getTerrainHeight(camX, camZ);
+    const minPhotoClear = PERF_FLAGS.feat_water_wetness_underwater ? 0.25 : 0.4;
     const resolvedCamY = relativeToTerrain ? camGround + camY : camY;
     const resolvedTargetY = relativeToTerrain ? getTerrainHeight(targetX, targetZ) + targetY : targetY;
-    this.photoPos.set(camX, Math.max(resolvedCamY, camGround + 0.4), camZ);
+    this.photoPos.set(camX, Math.max(resolvedCamY, camGround + minPhotoClear), camZ);
     const dx = targetX - this.photoPos.x;
     const dy = resolvedTargetY - this.photoPos.y;
     const dz = targetZ - this.photoPos.z;
@@ -272,7 +292,7 @@ export class CameraRig {
     this.photoPos.addScaledVector(_right, moveX * speed * dt);
     this.photoPos.y += moveY * speed * dt;
 
-    const minFloor = getTerrainHeight(this.photoPos.x, this.photoPos.z) + 0.4;
+    const minFloor = getTerrainHeight(this.photoPos.x, this.photoPos.z) + (PERF_FLAGS.feat_water_wetness_underwater ? 0.25 : 0.4);
     if (this.photoPos.y < minFloor) this.photoPos.y = minFloor;
 
     this.camera.position.copy(this.photoPos);

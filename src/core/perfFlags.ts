@@ -16,6 +16,15 @@ export interface PerfFlags {
   opt_dirty_uploads_anim_warmup: boolean;
   opt_ktx2_asset_cache: boolean;
   opt_governor_ui_audio: boolean;
+  feat_water_scene_copy: boolean;
+  feat_water_refraction_absorption: boolean;
+  feat_water_reflections_foam_wakes: boolean;
+  feat_water_wetness_underwater: boolean;
+  feat_waterfall_multilayer_mist: boolean;
+  feat_water_positional_audio: boolean;
+  feat_anim_locomotion_ik: boolean;
+  feat_anim_chopping_contact: boolean;
+  feat_anim_smart_sitting: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -28,6 +37,15 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_dirty_uploads_anim_warmup: true,
   opt_ktx2_asset_cache: true,
   opt_governor_ui_audio: true,
+  feat_water_scene_copy: true,
+  feat_water_refraction_absorption: true,
+  feat_water_reflections_foam_wakes: true,
+  feat_water_wetness_underwater: true,
+  feat_waterfall_multilayer_mist: true,
+  feat_water_positional_audio: true,
+  feat_anim_locomotion_ik: true,
+  feat_anim_chopping_contact: true,
+  feat_anim_smart_sitting: true,
 };
 
 function resolveFlags(): PerfFlags {

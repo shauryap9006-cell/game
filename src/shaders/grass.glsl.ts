@@ -63,7 +63,8 @@ void main() {
   mat3 instM3 = mat3(instModel);
   vec3 baseNormal = normalize(transformNormalFast(instM3, computeColInvSq(instM3), normal));
   vec3 windTilt = vec3(uWindDir.x, 0.35, uWindDir.y) * (gustAmt * 0.85);
-  vWorldNormal = normalize(baseNormal + windTilt);
+  vec3 nSum = baseNormal + windTilt;
+  vWorldNormal = dot(nSum, nSum) > 1e-5 ? normalize(nSum) : vec3(0.0, 1.0, 0.0);
   vWorldPos = worldPos.xyz;
   gl_Position = projectionMatrix * viewMatrix * worldPos;
 }
@@ -105,7 +106,8 @@ void main() {
   baseCol *= mix(0.93, 1.07, fiber) * midrib * mix(0.84, 1.03, rootAo);
 
   // Smooth upward-blended meadow dome normal so thin blades integrate naturally with sunlit terrain
-  vec3 bladeN = gl_FrontFacing ? normalize(vWorldNormal) : -normalize(vWorldNormal);
+  vec3 safeWN = dot(vWorldNormal, vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
+  vec3 bladeN = gl_FrontFacing ? safeWN : -safeWN;
   vec3 domeN = normalize(mix(vec3(0.0, 1.0, 0.0), bladeN, 0.28));
   float cloudSun = sampleCloudShadow(vWorldPos.xz, uTime, uWindDir);
   float ndotl = dot(domeN, uSunDir);
@@ -118,11 +120,12 @@ void main() {
   color += uSunGlowColor * windSheen;
 
   vec3 viewDir = normalize(cameraPosition - vWorldPos);
-  float tipGlow = pow(clamp(dot(-viewDir, uSunDir), 0.0, 1.0), 2.8) * vHeightT * mix(0.50, 1.0, vHeightT);
+  float tipDot = max(1e-4, clamp(dot(-viewDir, uSunDir), 0.0, 1.0));
+  float tipGlow = pow(tipDot, 2.8) * vHeightT * mix(0.50, 1.0, vHeightT);
   color += mix(uSunGlowColor, baseCol * 1.35, 0.38) * tipGlow * 0.32 * (1.0 - uNightFactor * 0.7);
   color += baseCol * uSkyColor * 0.18;
 
-  vec3 finalCol = applyPaintedFog(color, vWorldPos, uFogColor, uSunDir, uSunGlowColor, uFogDensity, uTime);
+  vec3 finalCol = max(applyPaintedFog(color, vWorldPos, uFogColor, uSunDir, uSunGlowColor, uFogDensity, uTime), vec3(0.0));
   gl_FragColor = vec4(finalCol, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>

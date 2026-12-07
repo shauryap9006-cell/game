@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { PERF_FLAGS } from '../core/perfFlags';
-import { TreeCollider } from '../core/types';
+import { SmartSeatAnchor, TreeCollider } from '../core/types';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
@@ -63,6 +63,7 @@ export class ForestLandmarks {
   public readonly staticColliders: StaticCylinderCollider[] = [];
   public readonly orbs: CollectibleOrb[] = [];
   public readonly campfirePositions: THREE.Vector3[] = [];
+  public readonly smartSeats: SmartSeatAnchor[] = [];
   public readonly elderTreeCollider: TreeCollider;
   private readonly bag = new DisposableBag();
   private readonly vines: THREE.Mesh[] = [];
@@ -1519,6 +1520,69 @@ export class ForestLandmarks {
       addPaintedMesh(ag, signPostGeo, woodMat, this.bag, { position: [2.4, 1.10, 1.8] });
       addPaintedMesh(ag, signBoardGeo, canvasArtMat, this.bag, { position: [2.4, 1.82, 1.8], rotation: [0, 0.28, 0.04] });
       this.group.add(ag);
+      if (PERF_FLAGS.feat_anim_smart_sitting) {
+        const sx = rx - 0.78 * sinA;
+        const sz = rz - 0.78 * cosA;
+        this.smartSeats.push({
+          id: `arbor_bench_${arborSpots.indexOf([rx, rz, rot]) >= 0 ? arborSpots.indexOf([rx, rz, rot]) : Math.round(rx)}_${Math.round(rz)}`,
+          label: 'Traveler Arbor Bench',
+          x: sx,
+          y: ry,
+          z: sz,
+          seatHeightY: ry - 0.05 + 0.68,
+          facingYaw: rot + Math.PI,
+          kind: 'bench',
+        });
+      }
+    }
+
+    if (PERF_FLAGS.feat_anim_smart_sitting) {
+      // Cozy Meadow Overlook Bench beside Spawn Trail + Creekside Gazebo Overlook Bench + Trail Shrine Meditation Step
+      const customBenches: Array<{ id: string; label: string; x: number; z: number; rotY: number; facingYaw: number }> = [
+        { id: 'spawn_meadow_bench', label: 'Meadow Trail Bench', x: 5.8, z: 22.0, rotY: 0.14, facingYaw: 0.14 },
+        { id: 'inn_porch_bench', label: 'Meadowbrook Inn Bench', x: -20.2, z: 23.6, rotY: 2.35, facingYaw: 2.35 + Math.PI },
+        { id: 'gazebo_overlook_bench', label: 'Creekside Gazebo Bench', x: 20.6, z: 8.2, rotY: 1.05, facingYaw: 1.05 + Math.PI },
+      ];
+      for (const b of customBenches) {
+        const by = getTerrainHeight(b.x, b.z);
+        const bg = new THREE.Group();
+        bg.position.set(b.x, by - 0.02, b.z);
+        bg.rotation.y = b.rotY;
+        addPaintedMesh(bg, benchPlankGeo, woodMat, this.bag, { position: [0, 0.50, 0] });
+        addPaintedMesh(bg, benchLegGeo, stoneMat, this.bag, { position: [-0.82, 0.22, 0] });
+        addPaintedMesh(bg, benchLegGeo, stoneMat, this.bag, { position: [0.82, 0.22, 0] });
+        this.group.add(bg);
+        this.staticColliders.push({ x: b.x, y: by, z: b.z, radius: 0.72, height: 0.7 });
+        this.smartSeats.push({
+          id: b.id,
+          label: b.label,
+          x: b.x,
+          y: by,
+          z: b.z,
+          seatHeightY: by - 0.02 + 0.56,
+          facingYaw: b.facingYaw,
+          kind: 'bench',
+        });
+      }
+
+      const stepX = 109.5;
+      const stepZ = 82.8;
+      const stepY = getTerrainHeight(stepX, stepZ);
+      const stepGeo = this.bag.add(createSculptedStoneBlock(1.4, 0.36, 0.9, 2, 1, 2, 0.02, 77));
+      addPaintedMesh(this.group, stepGeo, stoneMat, this.bag, {
+        position: [stepX, stepY + 0.16, stepZ],
+        rotation: [0, 0.42, 0],
+      });
+      this.smartSeats.push({
+        id: 'sakura_shrine_step',
+        label: 'Shrine Meditation Stone',
+        x: stepX,
+        y: stepY,
+        z: stepZ,
+        seatHeightY: stepY + 0.34,
+        facingYaw: Math.atan2(-(107 - stepX), -(81 - stepZ)),
+        kind: 'step',
+      });
     }
 
     // 5. Plein-Air Painter's Campsites with ringed stone firepit, cooking tripod & framed canvas
@@ -1578,6 +1642,22 @@ export class ForestLandmarks {
       addPaintedMesh(cg, benchLegGeo, stoneMat, this.bag, { position: [-2.25, 0.24, 0.98], rotation: [0, 0.8, 0] });
       addPaintedMesh(cg, benchLegGeo, stoneMat, this.bag, { position: [-1.35, 0.24, 0.02], rotation: [0, 0.8, 0] });
       this.group.add(cg);
+      if (PERF_FLAGS.feat_anim_smart_sitting) {
+        const cosC = Math.cos(rot);
+        const sinC = Math.sin(rot);
+        const sbX = kx + -1.8 * cosC + 0.5 * sinC;
+        const sbZ = kz - -1.8 * sinC + 0.5 * cosC;
+        this.smartSeats.push({
+          id: `camp_log_${i}`,
+          label: 'Campfire Timber Bench',
+          x: sbX,
+          y: ky,
+          z: sbZ,
+          seatHeightY: ky - 0.05 + 0.58,
+          facingYaw: Math.atan2(-(kx - sbX), -(kz - sbZ)),
+          kind: 'log',
+        });
+      }
     }
 
     // 6. Undulating Fairy-Ring Toadstools with underside gill collars scattered beneath biome canopies
@@ -1631,20 +1711,35 @@ export class ForestLandmarks {
   }
 
   private buildWindUpdraftVortices(shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
-    const ringGeo = this.bag.add(new THREE.TorusGeometry(2.6, 0.09, 6, 28));
-    ringGeo.rotateX(Math.PI * 0.5);
-    const windMat = this.bag.add(
-      createPainterlySurfaceMaterial(shared, {
-        baseColor: 0x9ef8f0,
-        accentColor: 0xfff8d4,
-        emissiveColor: 0x62f5dc,
-        emissiveStrength: 0.72,
-        nightEmissiveBoost: 1.8,
-        brushMap: brushes.impastoMap,
-        brushScale: 1.2,
-        rimStrength: 0.6,
-      })
+    const useSubtleRibbons = PERF_FLAGS.feat_waterfall_multilayer_mist;
+    const ringGeo = this.bag.add(
+      useSubtleRibbons
+        ? new THREE.TorusGeometry(2.55, 0.035, 5, 28, Math.PI * 1.35)
+        : new THREE.TorusGeometry(2.6, 0.09, 6, 28)
     );
+    ringGeo.rotateX(Math.PI * 0.5);
+    const windMat: THREE.Material = useSubtleRibbons
+      ? this.bag.add(
+          new THREE.MeshBasicMaterial({
+            color: 0xaef6ee,
+            transparent: true,
+            opacity: 0.30,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+          })
+        )
+      : this.bag.add(
+          createPainterlySurfaceMaterial(shared, {
+            baseColor: 0x9ef8f0,
+            accentColor: 0xfff8d4,
+            emissiveColor: 0x62f5dc,
+            emissiveStrength: 0.72,
+            nightEmissiveBoost: 1.8,
+            brushMap: brushes.impastoMap,
+            brushScale: 1.2,
+            rimStrength: 0.6,
+          })
+        );
 
     for (let u = 0; u < WORLD_UPDRAFTS.length; u++) {
       const zone = WORLD_UPDRAFTS[u];
@@ -1653,6 +1748,7 @@ export class ForestLandmarks {
         const mesh = new THREE.Mesh(ringGeo, windMat);
         mesh.position.set(zone.x, baseY + 2.0 + r * 6.0, zone.z);
         mesh.scale.setScalar(zone.radius / 3.0);
+        if (useSubtleRibbons) mesh.renderOrder = 3;
         this.group.add(mesh);
         this.updraftRings.push({ mesh, baseY, height: zone.height, phase: (u * 0.27 + r / 3) % 1 });
       }

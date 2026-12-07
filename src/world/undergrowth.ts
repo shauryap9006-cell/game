@@ -2099,7 +2099,12 @@ export class ForestUndergrowth {
       const sy = rng.range(0.55, 1.85);
       const sz = rng.range(0.7, 2.3);
 
-      _dummy.position.set(x, s.height + sy * 0.16, z);
+      const sinkY = PERF_FLAGS.feat_water_wetness_underwater
+        ? s.height < -0.5
+          ? -sy * 0.22
+          : -sy * 0.08
+        : sy * 0.16;
+      _dummy.position.set(x, s.height + sinkY, z);
       _dummy.rotation.set(rng.range(-0.16, 0.16), rng.range(0, Math.PI * 2), rng.range(-0.16, 0.16));
       _dummy.scale.set(sx, sy, sz);
       _dummy.updateMatrix();

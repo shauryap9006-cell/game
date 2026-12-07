@@ -24,6 +24,8 @@ export const PainterlyPostShader = {
     uCameraFar: { value: 420.0 },
     uTime: { value: 0 },
     uIntensity: { value: 0.62 },
+    uUnderWater: { value: 0 },
+    uUnderWaterDepth: { value: 0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -43,8 +45,25 @@ export const PainterlyPostShader = {
     uniform float uCameraFar;
     uniform float uTime;
     uniform float uIntensity;
+    uniform float uUnderWater;
+    uniform float uUnderWaterDepth;
 
     varying vec2 vUv;
+
+    vec3 applyUnderwaterGrade(vec3 col, vec2 uv, float linearZ, float uwFactor, float uwDepth, float timeSec, sampler2D impastoTex) {
+      vec3 sigmaUw = vec3(0.24, 0.072, 0.044);
+      vec3 uwTrans = exp(-sigmaUw * clamp(linearZ, 0.0, 26.0));
+      vec3 uwScatter = mix(vec3(0.035, 0.22, 0.30), vec3(0.015, 0.11, 0.19), clamp(uwDepth * 0.45, 0.0, 1.0));
+      float depthBlend = uwFactor * smoothstep(0.55, 5.2, linearZ);
+      vec3 outCol = mix(col, col * uwTrans + uwScatter * (vec3(1.0) - uwTrans), depthBlend);
+
+      // Soft sun-shaft pillars from overhead Snell's window & delicate floating water particulates
+      float shaftWave = sin(uv.x * 16.0 - timeSec * 0.55 + uv.y * 2.4) * 0.5 + 0.5;
+      float sunRays = pow(shaftWave, 3.0) * smoothstep(0.28, 0.94, uv.y) * smoothstep(0.5, 4.0, linearZ);
+      float speck = smoothstep(0.78, 0.96, texture2D(impastoTex, uv * vec2(2.6, 1.6) + vec2(timeSec * 0.018, -timeSec * 0.032)).r);
+      outCol += vec3(0.14, 0.42, 0.46) * (sunRays * 0.18 + speck * 0.038 * smoothstep(1.2, 8.0, linearZ)) * uwFactor;
+      return outCol;
+    }
 
     float luma(vec3 c) {
       return dot(c, vec3(0.299, 0.587, 0.114));
@@ -108,7 +127,7 @@ export const PainterlyPostShader = {
       #ifdef USE_OPTIMIZED_KUWAHARA
         for (int j = -2; j <= 2; j++) {
           for (int i = -2; i <= 2; i++) {
-            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 c = clamp(texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb, vec3(0.0), vec3(16.0));
             vec3 tc = c / (1.0 + max(0.0, luma(c)));
             vec3 tc2 = tc * tc;
             if (i <= 0 && j <= 0) { m0 += c; sq0 += tc2; }
@@ -120,7 +139,7 @@ export const PainterlyPostShader = {
       #else
         for (int j = -2; j <= 0; j++) {
           for (int i = -2; i <= 0; i++) {
-            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 c = clamp(texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb, vec3(0.0), vec3(16.0));
             vec3 tc = c / (1.0 + max(0.0, luma(c)));
             m0 += c; sq0 += tc * tc;
           }
@@ -172,24 +191,34 @@ export const PainterlyPostShader = {
       vec2 texel = 1.0 / max(uResolution, vec2(1.0));
       float inten = clamp(uIntensity, 0.0, 1.0);
 
-      vec3 original = texture2D(tDiffuse, vUv).rgb;
+      float rawCenterZ = -readViewZ(vUv);
+      vec2 sampleUv = vUv;
+      if (uUnderWater > 0.001) {
+        vec2 uwWobble = vec2(
+          sin(vUv.y * 21.0 + uTime * 2.2),
+          cos(vUv.x * 17.0 - uTime * 1.8)
+        ) * 0.0020 * uUnderWater * smoothstep(0.75, 6.5, rawCenterZ);
+        sampleUv = clamp(vUv + uwWobble, vec2(0.002), vec2(0.998));
+      }
+
+      vec3 original = texture2D(tDiffuse, sampleUv).rgb;
       // Preserve bright HDR bloom sources (orbs, mushrooms, lantern halos, stars)
       float hdrPreserve = smoothstep(0.80, 1.85, luma(original));
 
       vec3 color = original;
       if (inten > 0.001 && hdrPreserve < 0.999) {
         // Single 3x3 luminance neighborhood shared by structure tensor and Sobel edge check
-        float lTL = toneLuma(texture2D(tDiffuse, vUv + texel * vec2(-1.0,  1.0)).rgb);
-        float lT  = toneLuma(texture2D(tDiffuse, vUv + texel * vec2( 0.0,  1.0)).rgb);
-        float lTR = toneLuma(texture2D(tDiffuse, vUv + texel * vec2( 1.0,  1.0)).rgb);
-        float lL  = toneLuma(texture2D(tDiffuse, vUv + texel * vec2(-1.0,  0.0)).rgb);
-        float lR  = toneLuma(texture2D(tDiffuse, vUv + texel * vec2( 1.0,  0.0)).rgb);
-        float lBL = toneLuma(texture2D(tDiffuse, vUv + texel * vec2(-1.0, -1.0)).rgb);
-        float lB  = toneLuma(texture2D(tDiffuse, vUv + texel * vec2( 0.0, -1.0)).rgb);
-        float lBR = toneLuma(texture2D(tDiffuse, vUv + texel * vec2( 1.0, -1.0)).rgb);
+        float lTL = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2(-1.0,  1.0)).rgb);
+        float lT  = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2( 0.0,  1.0)).rgb);
+        float lTR = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2( 1.0,  1.0)).rgb);
+        float lL  = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2(-1.0,  0.0)).rgb);
+        float lR  = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2( 1.0,  0.0)).rgb);
+        float lBL = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2(-1.0, -1.0)).rgb);
+        float lB  = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2( 0.0, -1.0)).rgb);
+        float lBR = toneLuma(texture2D(tDiffuse, sampleUv + texel * vec2( 1.0, -1.0)).rgb);
 
         vec3 oilPainted = anisotropicKuwahara(
-          vUv,
+          sampleUv,
           texel,
           0.42 + 0.24 * inten,
           lTL,
@@ -206,11 +235,11 @@ export const PainterlyPostShader = {
         float gyL = -lTL - 2.0 * lT - lTR + lBL + 2.0 * lB + lBR;
         float lumaEdge = sqrt(gxL * gxL + gyL * gyL);
 
-        float centerZ = -readViewZ(vUv);
-        float zTL = -readViewZ(vUv + texel * vec2(-1.0,  1.0));
-        float zTR = -readViewZ(vUv + texel * vec2( 1.0,  1.0));
-        float zBL = -readViewZ(vUv + texel * vec2(-1.0, -1.0));
-        float zBR = -readViewZ(vUv + texel * vec2( 1.0, -1.0));
+        float centerZ = -readViewZ(sampleUv);
+        float zTL = -readViewZ(sampleUv + texel * vec2(-1.0,  1.0));
+        float zTR = -readViewZ(sampleUv + texel * vec2( 1.0,  1.0));
+        float zBL = -readViewZ(sampleUv + texel * vec2(-1.0, -1.0));
+        float zBR = -readViewZ(sampleUv + texel * vec2( 1.0, -1.0));
         float dDiag = abs(zTL - zBR) + abs(zTR - zBL);
         float depthEdge = clamp(dDiag / max(1.8, centerZ * 0.14), 0.0, 2.0);
 
@@ -225,8 +254,9 @@ export const PainterlyPostShader = {
       color = mix(color, color * mix(vec3(1.0), paper, 0.16), inten * 0.20 * (1.0 - hdrPreserve * 0.75));
 
       // Painterly color grading: linear-space lifted indigo blacks + gently boosted midtone vibrance
+      color = max(color, vec3(0.0));
       float lum = luma(color);
-      color = mix(vec3(lum), color, 1.0 + 0.16 * inten);
+      color = max(mix(vec3(lum), color, 1.0 + 0.16 * inten), vec3(0.0));
       color = max(color, vec3(0.0045, 0.0040, 0.0085) * inten + color * (1.0 - 0.02 * inten));
 
       // Soft warm-edge gallery vignette
@@ -234,7 +264,11 @@ export const PainterlyPostShader = {
       float vig = smoothstep(1.20, 0.42, length(vigCoord));
       color *= mix(1.0, 0.85 + 0.15 * vig, 0.50 + 0.25 * inten);
 
-      gl_FragColor = vec4(color, 1.0);
+      if (uUnderWater > 0.001) {
+        color = applyUnderwaterGrade(color, sampleUv, rawCenterZ, uUnderWater, uUnderWaterDepth, uTime, uImpastoMap);
+      }
+
+      gl_FragColor = vec4(clamp(color, vec3(0.0), vec3(16.0)), 1.0);
     }
   `,
 };
@@ -250,6 +284,8 @@ export const SoftwarePainterlyShader = {
     uCameraFar: { value: 420.0 },
     uTime: { value: 0 },
     uIntensity: { value: 0.62 },
+    uUnderWater: { value: 0 },
+    uUnderWaterDepth: { value: 0 },
   },
   vertexShader: PainterlyPostShader.vertexShader,
   fragmentShader: /* glsl */ `
@@ -263,6 +299,8 @@ export const SoftwarePainterlyShader = {
     uniform float uCameraFar;
     uniform float uTime;
     uniform float uIntensity;
+    uniform float uUnderWater;
+    uniform float uUnderWaterDepth;
 
     varying vec2 vUv;
 
@@ -295,6 +333,15 @@ export const SoftwarePainterlyShader = {
       vec2 vigCoord = (vUv - 0.5) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
       float vig = smoothstep(1.20, 0.42, length(vigCoord));
       color *= mix(1.0, 0.85 + 0.15 * vig, 0.50 + 0.25 * inten);
+
+      if (uUnderWater > 0.001) {
+        float linearZ = -readViewZ(vUv);
+        vec3 sigmaUw = vec3(0.24, 0.072, 0.044);
+        vec3 uwTrans = exp(-sigmaUw * clamp(linearZ, 0.0, 26.0));
+        vec3 uwScatter = mix(vec3(0.035, 0.22, 0.30), vec3(0.015, 0.11, 0.19), clamp(uUnderWaterDepth * 0.45, 0.0, 1.0));
+        float depthBlend = uUnderWater * smoothstep(0.55, 5.2, linearZ);
+        color = mix(color, color * uwTrans + uwScatter * (vec3(1.0) - uwTrans), depthBlend);
+      }
 
       gl_FragColor = vec4(color, 1.0);
     }

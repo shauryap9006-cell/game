@@ -19,9 +19,12 @@ export class PaintedTerrain {
   private readonly bag = new DisposableBag();
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
+    const terrainDefines: Record<string, string> = {};
+    if (PERF_FLAGS.opt_baked_brush_derivatives) terrainDefines.USE_BAKED_DERIV = '';
+    if (PERF_FLAGS.feat_water_wetness_underwater) terrainDefines.USE_WATER_WETNESS = '';
     this.material = this.bag.add(
       new THREE.ShaderMaterial({
-        defines: PERF_FLAGS.opt_baked_brush_derivatives ? { USE_BAKED_DERIV: '' } : undefined,
+        defines: Object.keys(terrainDefines).length > 0 ? terrainDefines : undefined,
         uniforms: {
           uImpastoMap: { value: brushes.impastoMap },
           uBarkMap: { value: brushes.barkSmearMap },
