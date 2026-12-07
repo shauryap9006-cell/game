@@ -176,6 +176,18 @@ void main() {
   vec3 shoreCol = mix(vec3(0.44, 0.39, 0.30), vec3(0.20, 0.31, 0.34), wetShore);
   groundCol = mix(groundCol, shoreCol, wetShore * 0.84);
 
+  float porosityWet = 0.0;
+  #ifdef USE_WATER_WETNESS
+    float heightAboveWater = vWorldPos.y - (-1.15);
+    float bankHeightWet = 1.0 - smoothstep(-0.08, 0.45, heightAboveWater);
+    vec2 fallsOff = vWorldPos.xz - vec2(48.5, -23.5);
+    float fallsSprayWet = exp(-dot(fallsOff, fallsOff) / 95.0) * smoothstep(9.5, 0.5, max(0.0, heightAboveWater));
+    float bankFactor = clamp(smoothstep(0.02, 0.30, vMasks.y) + step(heightAboveWater, 0.04) * 0.7, 0.0, 1.0);
+    porosityWet = clamp(max(bankHeightWet * (0.42 + 0.58 * bankFactor), fallsSprayWet * 0.88), 0.0, 1.0);
+    groundCol *= mix(1.0, 0.50, porosityWet);
+    groundCol = mix(groundCol, groundCol * vec3(0.76, 0.90, 0.82), porosityWet * 0.28);
+  #endif
+
   // Fine continuous procedural soil/mineral grain for close-up HD crispness without repeating noise blocks
   float microSoil = vnoise2(vWorldPos.xz * 3.8) * 0.65 + vnoise2(vWorldPos.xz * 9.5) * 0.35;
   groundCol *= mix(0.95, 1.05, microSoil);
@@ -216,10 +228,20 @@ void main() {
     uSkyColor,
     uSunGlowColor,
     brushHeight,
-    max(brushRidge, wetShore * 0.65),
-    mix(0.18, 0.36, wetShore),
+    max(brushRidge, max(wetShore, porosityWet) * 0.65),
+    mix(0.18, 0.44, max(wetShore, porosityWet)),
     ao
   );
+
+  #ifdef USE_WATER_WETNESS
+    if (porosityWet > 0.01 && vWorldPos.y > -1.16) {
+      vec3 wetV = normalize(cameraPosition - vWorldPos);
+      vec3 wetH = normalize(uSunDir + wetV);
+      float wetF = 0.04 + 0.96 * pow(1.0 - max(dot(wetV, impastoN), 0.0), 5.0);
+      float wetSpec = pow(max(dot(impastoN, wetH), 0.0), mix(22.0, 68.0, porosityWet));
+      lit += (uSunColor * wetSpec * 0.58 + uSkyColor * wetF * 0.24) * porosityWet * smoothstep(-0.08, 0.06, vWorldPos.y - (-1.15));
+    }
+  #endif
 
   // Mystical glade & Lavender fairy bioluminescence at twilight/night
   float bioMask = (vBiome.w + vBiomeExt.x * 0.45) * uNightFactor * smoothstep(0.56, 0.82, fineStroke.b);

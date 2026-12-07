@@ -477,6 +477,14 @@ export class PaintedWaterSystem {
         scale: [sx, sy, sz],
         rotation: [i * 0.37, i * 1.07, i * 0.24],
       });
+      if (PERF_FLAGS.feat_water_wetness_underwater && ry <= WATER_LEVEL + 4.0) {
+        // Bedrock anchor plinth reaching pond bed so base boulders never appear floating underwater
+        addPaintedMesh(this.group, cliffGeo, cliffMat, this.bag, {
+          position: [rx, ry - sy * 0.78, rz],
+          scale: [sx * 0.92, sy * 1.35, sz * 0.92],
+          rotation: [0, i * 0.95, 0],
+        });
+      }
     }
 
     const rippleGeo = this.bag.add(new THREE.RingGeometry(0.75, 1.0, 32));
@@ -510,6 +518,9 @@ export class PaintedWaterSystem {
       })
     );
     const stoneGeo = this.bag.add(createChiseledRockGeometry(2, 11.4, 0.42));
+    const pedestalGeo = PERF_FLAGS.feat_water_wetness_underwater
+      ? this.bag.add(new THREE.CylinderGeometry(0.66, 0.92, 2.3, 8))
+      : null;
     const creekStones = getCreekSteppingStoneCoords();
     for (let i = 0; i < creekStones.length; i++) {
       const { x: sx, z: sz } = creekStones[i];
@@ -520,6 +531,14 @@ export class PaintedWaterSystem {
         rotation: [0, (i - 3) * 0.8, 0],
         castShadow: false,
       });
+      if (pedestalGeo) {
+        addPaintedMesh(this.group, pedestalGeo, stoneMat, this.bag, {
+          position: [sx, h - 1.08, sz],
+          scale: [1.02, 1.0, 0.98],
+          rotation: [0, i * 0.7, 0],
+          castShadow: false,
+        });
+      }
     }
 
     // Sakura causeway stones across Mirror Lake toward Sanctuary Island
@@ -532,6 +551,14 @@ export class PaintedWaterSystem {
         rotation: [0, i * 0.65, 0],
         castShadow: false,
       });
+      if (pedestalGeo) {
+        addPaintedMesh(this.group, pedestalGeo, stoneMat, this.bag, {
+          position: [sx, WATER_LEVEL - 1.12, sz],
+          scale: [1.08, 1.05, 1.04],
+          rotation: [0, i * 0.5, 0],
+          castShadow: false,
+        });
+      }
     }
   }
 
@@ -719,7 +746,8 @@ export class PaintedWaterSystem {
 
     // Sculpted wooden skiff rowboat with curved hull ribs, gunwales, benches & resting oars
     const boat = new THREE.Group();
-    boat.position.set(199, WATER_LEVEL + 0.14, PIER_Z + 5.2);
+    const boatRestY = WATER_LEVEL + (PERF_FLAGS.feat_water_wetness_underwater ? 0.22 : 0.14);
+    boat.position.set(199, boatRestY, PIER_Z + 5.2);
     boat.rotation.y = 0.42;
 
     const uSteps = 22;
@@ -1144,7 +1172,8 @@ export class PaintedWaterSystem {
     }
 
     if (this.rowboatGroup) {
-      this.rowboatGroup.position.y = WATER_LEVEL + 0.14 + Math.sin(time * 1.35) * 0.04;
+      const restY = WATER_LEVEL + (PERF_FLAGS.feat_water_wetness_underwater ? 0.22 : 0.14);
+      this.rowboatGroup.position.y = restY + Math.sin(time * 1.35) * 0.032;
       this.rowboatGroup.rotation.z = Math.sin(time * 1.05) * 0.035;
     }
 

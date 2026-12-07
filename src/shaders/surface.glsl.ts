@@ -226,6 +226,16 @@ void main() {
   vec3 albedo = mix(matBaseColor, matAccentColor, smoothstep(0.24, 0.78, strokeTone)) * vInstanceColor;
   albedo = shiftHueValue(albedo, (strokeTone - 0.5) * uColorJitter, (strokeHeight - 0.5) * uColorJitter * 1.15);
 
+  float surfWet = 0.0;
+  #ifdef USE_WATER_WETNESS
+    float hAboveW = vWorldPos.y - (-1.15);
+    float wlWet = (1.0 - smoothstep(-0.06, 0.45, hAboveW)) * smoothstep(-3.4, -1.2, hAboveW);
+    vec2 wfOff = vWorldPos.xz - vec2(49.0, -24.0);
+    float wfSpray = exp(-dot(wfOff, wfOff) / 88.0) * smoothstep(9.5, 0.4, max(0.0, hAboveW));
+    surfWet = clamp(max(wlWet, wfSpray * 0.92), 0.0, 1.0);
+    albedo *= mix(1.0, 0.52, surfWet);
+  #endif
+
   // Smooth tangent-space triplanar central differences (zero 2x2 hardware dFdx/dFdy quad noise)
   vec3 surfT, surfB;
   computeOrthoBasis(N, surfT, surfB);
@@ -253,9 +263,19 @@ void main() {
     uSunGlowColor,
     strokeHeight,
     strokeRidge,
-    matRimStrength,
+    max(matRimStrength, surfWet * 0.46),
     mix(0.84, 1.0, cloudSun)
   );
+
+  #ifdef USE_WATER_WETNESS
+    if (surfWet > 0.01 && vWorldPos.y > -1.16) {
+      vec3 wetView = normalize(cameraPosition - vWorldPos);
+      vec3 wetHalf = normalize(uSunDir + wetView);
+      float wetFresnel = 0.04 + 0.96 * pow(1.0 - max(dot(wetView, impastoN), 0.0), 5.0);
+      float wetGlint = pow(max(dot(impastoN, wetHalf), 0.0), 64.0);
+      lit += (uSunColor * wetGlint * 0.62 + uSkyColor * wetFresnel * 0.28) * surfWet * smoothstep(-0.06, 0.06, vWorldPos.y - (-1.15));
+    }
+  #endif
 
   // Soft atmospheric grazing rim without harsh dark ink darkening across world models
   float glowAmt = uEmissiveStrength + uNightEmissiveBoost * uNightFactor;
@@ -303,13 +323,16 @@ export function createPainterlySurfaceMaterial(
   // terrain & foliage shaders consume the baked derivative maps across high-overdraw landscape pixels.
   const derivMap = null;
   const derivChannel = 0.0;
-  const useBakedDeriv = false;
+  const surfDefines: Record<string, string> = {};
+  if (PERF_FLAGS.feat_water_wetness_underwater) {
+    surfDefines.USE_WATER_WETNESS = '';
+  }
 
   return new THREE.ShaderMaterial({
     vertexShader: SURFACE_VERTEX_SHADER,
     fragmentShader: SURFACE_FRAGMENT_SHADER,
     side: opts.side ?? THREE.FrontSide,
-    defines: useBakedDeriv ? { USE_BAKED_DERIV: '' } : undefined,
+    defines: Object.keys(surfDefines).length > 0 ? surfDefines : undefined,
     uniforms: {
       uBrushMap: { value: opts.brushMap },
       uDerivMap: { value: derivMap ?? opts.brushMap },

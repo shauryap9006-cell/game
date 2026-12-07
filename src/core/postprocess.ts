@@ -8,6 +8,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { PainterlyPostShader, SoftwarePainterlyShader } from '../shaders/painterlyPost.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
+import { LAKE_CENTER_X, LAKE_CENTER_Z, WATER_LEVEL, getStreamCenterX } from '../utils/noise';
 import { PERF_FLAGS } from './perfFlags';
 import { QualityPreset } from './types';
 
@@ -336,6 +337,21 @@ export class PainterlyPostPipeline {
     this.painterlyPass.uniforms.uCameraFar.value = camera.far;
     // Always bind the depth buffer corresponding to RenderPass's write target
     this.painterlyPass.uniforms.tDepth.value = this.composer.readBuffer.depthTexture;
+
+    let underwater = 0;
+    let underwaterDepth = 0;
+    if (PERF_FLAGS.feat_water_wetness_underwater && camera.position.y < WATER_LEVEL - 0.015) {
+      const cx = camera.position.x;
+      const cz = camera.position.z;
+      const inChannel = Math.abs(cx - getStreamCenterX(cz)) < 26 && cz > -36 && cz < 320;
+      const inLake = Math.hypot(cx - LAKE_CENTER_X, cz - LAKE_CENTER_Z) < 67;
+      if (inChannel || inLake) {
+        underwaterDepth = WATER_LEVEL - camera.position.y;
+        underwater = Math.min(1, underwaterDepth / 0.08);
+      }
+    }
+    this.painterlyPass.uniforms.uUnderWater.value = underwater;
+    this.painterlyPass.uniforms.uUnderWaterDepth.value = underwaterDepth;
 
     if (!this.enabled || (this.isSoftwareGl && this.currentPreset === 'low')) {
       renderer.render(scene, camera);

@@ -129,7 +129,8 @@ export class CameraRig {
   ): void {
     const sens = 0.0026;
     this.yaw -= lookDeltaX * sens;
-    this.pitch = clamp(this.pitch + lookDeltaY * sens, -0.18, 1.15);
+    const minPitch = PERF_FLAGS.feat_water_wetness_underwater ? -0.44 : -0.18;
+    this.pitch = clamp(this.pitch + lookDeltaY * sens, minPitch, 1.15);
 
     if (zoomDelta !== 0) {
       this.targetDistance = clamp(this.targetDistance + zoomDelta * 0.65, 3.6, 13.5);
@@ -157,6 +158,7 @@ export class CameraRig {
 
     // Check terrain and nearby tree trunk clearance along the camera arm
     let allowedDist = this.targetDistance;
+    const groundClear = PERF_FLAGS.feat_water_wetness_underwater ? 0.45 : 0.65;
 
     // 1. Sample 6 points along the camera ray for terrain clearance
     for (let s = 1; s <= 6; s++) {
@@ -164,7 +166,7 @@ export class CameraRig {
       const sx = this.smoothedTarget.x + _rayDir.x * d;
       const sy = this.smoothedTarget.y + _rayDir.y * d;
       const sz = this.smoothedTarget.z + _rayDir.z * d;
-      const terrainY = getTerrainHeight(sx, sz) + 0.65;
+      const terrainY = getTerrainHeight(sx, sz) + groundClear;
       if (sy < terrainY) {
         allowedDist = Math.min(allowedDist, Math.max(2.6, d - 0.5));
         break;
@@ -198,7 +200,8 @@ export class CameraRig {
     this.currentDistance = damp(this.currentDistance, allowedDist, distLambda, dt);
 
     _desiredPos.copy(this.smoothedTarget).addScaledVector(_rayDir, this.currentDistance);
-    const groundFloor = getTerrainHeight(_desiredPos.x, _desiredPos.z) + 0.68;
+    const floorOffset = PERF_FLAGS.feat_water_wetness_underwater ? 0.45 : 0.68;
+    const groundFloor = getTerrainHeight(_desiredPos.x, _desiredPos.z) + floorOffset;
     if (_desiredPos.y < groundFloor) {
       _desiredPos.y = groundFloor;
     }
@@ -239,9 +242,10 @@ export class CameraRig {
     relativeToTerrain = false
   ): void {
     const camGround = getTerrainHeight(camX, camZ);
+    const minPhotoClear = PERF_FLAGS.feat_water_wetness_underwater ? 0.25 : 0.4;
     const resolvedCamY = relativeToTerrain ? camGround + camY : camY;
     const resolvedTargetY = relativeToTerrain ? getTerrainHeight(targetX, targetZ) + targetY : targetY;
-    this.photoPos.set(camX, Math.max(resolvedCamY, camGround + 0.4), camZ);
+    this.photoPos.set(camX, Math.max(resolvedCamY, camGround + minPhotoClear), camZ);
     const dx = targetX - this.photoPos.x;
     const dy = resolvedTargetY - this.photoPos.y;
     const dz = targetZ - this.photoPos.z;
@@ -272,7 +276,7 @@ export class CameraRig {
     this.photoPos.addScaledVector(_right, moveX * speed * dt);
     this.photoPos.y += moveY * speed * dt;
 
-    const minFloor = getTerrainHeight(this.photoPos.x, this.photoPos.z) + 0.4;
+    const minFloor = getTerrainHeight(this.photoPos.x, this.photoPos.z) + (PERF_FLAGS.feat_water_wetness_underwater ? 0.25 : 0.4);
     if (this.photoPos.y < minFloor) this.photoPos.y = minFloor;
 
     this.camera.position.copy(this.photoPos);

@@ -229,17 +229,20 @@ void main() {
       // Underwater view looking UP at water underside: Snell's Window (~48.6 deg) + Total Internal Reflection
       vec3 underN = -waveN;
       float cosUnder = max(dot(viewDir, underN), 0.0);
-      float snellWindow = smoothstep(0.55, 0.72, cosUnder);
-      vec3 skyReflUnder = mix(vec3(0.04, 0.24, 0.34), vec3(0.02, 0.08, 0.18), uNightFactor);
-      vec3 refractedUp = mix(uSkyColor * 0.78, uSunGlowColor * 0.95, 0.25);
+      float snellWindow = smoothstep(0.54, 0.72, cosUnder);
+      float snellRim = exp(-pow((cosUnder - 0.65) * 9.0, 2.0));
+      vec3 skyReflUnder = mix(vec3(0.03, 0.22, 0.32), vec3(0.015, 0.06, 0.16), uNightFactor);
+      vec3 refractedUp = mix(uSkyColor * 0.80, uSunGlowColor * 0.96, 0.28);
       if (uHasOpaqueCopy > 0.5) {
-        vec2 upUv = clamp(screenUv + waveN.xz * 0.045, vec2(0.002), vec2(0.998));
+        vec2 upUv = clamp(screenUv + waveN.xz * 0.048, vec2(0.002), vec2(0.998));
         refractedUp = texture2D(tOpaqueColor, upUv).rgb;
       }
-      // Subtle capillary shimmer inside TIR dome
+      // Subtle capillary shimmer inside TIR dome + solar crown inside Snell cone
       float tirWave = smoothstep(0.45, 0.90, wnA.x * 0.5 + 0.5);
-      vec3 tirCol = mix(skyReflUnder, mix(uSkyColor, vec3(0.14, 0.52, 0.62), 0.6), tirWave * 0.35);
+      vec3 tirCol = mix(skyReflUnder, mix(uSkyColor, vec3(0.12, 0.48, 0.58), 0.6), tirWave * 0.36);
+      float sunCore = pow(max(dot(-viewDir, uSunDir), 0.0), 14.0) * snellWindow * (1.0 - uNightFactor * 0.8);
       vec3 underCol = mix(tirCol, refractedUp * vec3(0.84, 0.96, 1.0), snellWindow);
+      underCol += uSunColor * (sunCore * 0.48 + snellRim * 0.14 * (1.0 - uNightFactor * 0.7));
       gl_FragColor = vec4(underCol, mix(0.88, 0.96, snellWindow));
       #include <tonemapping_fragment>
       #include <colorspace_fragment>
