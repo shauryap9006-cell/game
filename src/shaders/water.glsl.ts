@@ -46,6 +46,82 @@ void main() {
 }
 `;
 
+export const WAKE_SIM_VERTEX_SHADER = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+
+export const WAKE_SIM_FRAGMENT_SHADER = /* glsl */ `
+uniform sampler2D tPrevWake;
+uniform vec2 uShiftUv;
+uniform float uTexelStep;
+uniform float uDamping;
+uniform vec2 uHeroLocalUv;
+uniform float uHeroImpulse;
+uniform vec2 uPlungeLocalUv;
+uniform float uPlungeStrength;
+uniform vec2 uKoiUv0;
+uniform vec2 uKoiUv1;
+uniform float uKoiActive0;
+uniform float uKoiActive1;
+uniform float uTime;
+
+varying vec2 vUv;
+
+vec3 samplePrev(vec2 uv) {
+  if (uv.x < 0.012 || uv.x > 0.988 || uv.y < 0.012 || uv.y > 0.988) {
+    return vec3(0.0);
+  }
+  return texture2D(tPrevWake, uv).rgb;
+}
+
+void main() {
+  vec2 prevUv = vUv + uShiftUv;
+  vec3 c = samplePrev(prevUv);
+  float hCurr = c.r;
+  float hPrev = c.g;
+  float foamPrev = c.b;
+
+  float hL = samplePrev(prevUv - vec2(uTexelStep, 0.0)).r;
+  float hR = samplePrev(prevUv + vec2(uTexelStep, 0.0)).r;
+  float hD = samplePrev(prevUv - vec2(0.0, uTexelStep)).r;
+  float hU = samplePrev(prevUv + vec2(0.0, uTexelStep)).r;
+  float avg = 0.25 * (hL + hR + hD + hU);
+
+  float hNext = (2.0 * hCurr - hPrev + 0.36 * (avg - hCurr)) * uDamping;
+  float foam = foamPrev * 0.965;
+
+  if (uHeroImpulse > 0.001) {
+    float dHero = length(vUv - uHeroLocalUv);
+    float heroWave = exp(-(dHero * dHero) / 0.00075);
+    hNext -= heroWave * uHeroImpulse;
+    foam = max(foam, heroWave * clamp(uHeroImpulse * 1.9, 0.0, 0.85));
+  }
+
+  if (uPlungeStrength > 0.001) {
+    float dPlunge = length(vUv - uPlungeLocalUv);
+    float boil = exp(-(dPlunge * dPlunge) / 0.0075) * sin(dPlunge * 58.0 - uTime * 9.5);
+    hNext += boil * 0.045 * uPlungeStrength;
+    foam = max(foam, exp(-(dPlunge * dPlunge) / 0.009) * 0.72 * uPlungeStrength);
+  }
+
+  if (uKoiActive0 > 0.5) {
+    float dK0 = length(vUv - uKoiUv0);
+    hNext -= exp(-(dK0 * dK0) / 0.00028) * 0.055;
+  }
+  if (uKoiActive1 > 0.5) {
+    float dK1 = length(vUv - uKoiUv1);
+    hNext -= exp(-(dK1 * dK1) / 0.00028) * 0.055;
+  }
+
+  hNext = clamp(hNext, -0.75, 0.75);
+  gl_FragColor = vec4(hNext, clamp(hCurr, -0.75, 0.75), clamp(foam, 0.0, 1.0), 1.0);
+}
+`;
+
 export const WATER_FRAGMENT_SHADER = /* glsl */ `
 #include <packing>
 uniform sampler2D uImpastoMap;
@@ -54,13 +130,19 @@ uniform sampler2D tNormalMapA;
 uniform sampler2D tNormalMapB;
 uniform sampler2D tOpaqueColor;
 uniform sampler2D tOpaqueDepth;
+uniform samplerCube tSkyCube;
+uniform sampler2D tWakeMap;
 uniform vec4 uFlowBounds;
+uniform vec4 uWakeBounds;
 uniform vec2 uScreenSize;
 uniform float uCameraNear;
 uniform float uCameraFar;
 uniform float uHasOpaqueCopy;
 uniform float uUseFlowMap;
 uniform float uUsePhysicalOptics;
+uniform float uUseSkyCube;
+uniform float uUseWakeSim;
+uniform float uUseReflFoam;
 uniform float uDiscardInLake;
 uniform float uTime;
 uniform float uFlowSpeed;
@@ -121,6 +203,24 @@ void main() {
     vec3 wnA = unpackNormalTangent(mix(nA0, nA1, flowBlend), flowDir, 0.38 * normScale);
     vec3 wnB = unpackNormalTangent(mix(nB0, nB1, flowBlend), flowDir, 0.24 * normScale);
     vec3 waveN = normalize(vec3(wnA.x + wnB.x, 1.0, wnA.z + wnB.z) + vec3(vWaveNormal.x, 0.0, vWaveNormal.z) * 0.45);
+
+    float wakeFoam = 0.0;
+    if (uUseWakeSim > 0.5) {
+      vec2 wakeUv = (vWorldPos.xz - uWakeBounds.xy) * uWakeBounds.zw;
+      float wakeEdge = smoothstep(0.02, 0.10, wakeUv.x) * smoothstep(0.98, 0.90, wakeUv.x)
+                     * smoothstep(0.02, 0.10, wakeUv.y) * smoothstep(0.98, 0.90, wakeUv.y);
+      if (wakeEdge > 0.001) {
+        float wStep = 1.0 / 128.0;
+        vec3 wakeSample = texture2D(tWakeMap, wakeUv).rgb;
+        float hL = texture2D(tWakeMap, wakeUv - vec2(wStep, 0.0)).r;
+        float hR = texture2D(tWakeMap, wakeUv + vec2(wStep, 0.0)).r;
+        float hD = texture2D(tWakeMap, wakeUv - vec2(0.0, wStep)).r;
+        float hU = texture2D(tWakeMap, wakeUv + vec2(0.0, wStep)).r;
+        vec3 wakeN = vec3((hL - hR) * 3.8 * wakeEdge, 0.0, (hD - hU) * 3.8 * wakeEdge);
+        waveN = normalize(waveN + wakeN);
+        wakeFoam = wakeSample.b * wakeEdge * 0.78;
+      }
+    }
 
     vec3 viewDir = normalize(cameraPosition - vWorldPos);
     vec2 screenUv = clamp(gl_FragCoord.xy / max(uScreenSize, vec2(1.0)), vec2(0.001), vec2(0.999));
@@ -189,17 +289,52 @@ void main() {
       ? refractedScene * transmittance + (scatterCol * (vec3(1.0) - transmittance) + uSunColor * caustics * 0.24 * (1.0 - uNightFactor * 0.7))
       : mix(shallowScatter, deepScatter, smoothstep(0.15, 1.0, sdfClear));
 
-    // Schlick Fresnel reflection (F0 = 0.02)
+    // Schlick Fresnel reflection (F0 = 0.02) using live sky cubemap + distance mip roughness
     float NdotV = max(dot(viewDir, waveN), 0.001);
     float fresnel = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
     vec3 reflColor = mix(uSkyColor * 0.88, uSunGlowColor, clamp(0.15 + pow(1.0 - NdotV, 2.0) * 0.35, 0.0, 0.55));
-    vec3 waterSurfaceCol = mix(bodyCol, reflColor, clamp(fresnel * 0.85, 0.02, 0.88));
+    if (uUseReflFoam > 0.5 && uUseSkyCube > 0.5) {
+      vec3 reflDir = reflect(-viewDir, waveN);
+      reflDir.y = max(reflDir.y, 0.04);
+      float waveRough = clamp((abs(wnA.x + wnB.x) + abs(wnA.z + wnB.z)) * 0.72, 0.0, 1.4);
+      float reflLod = mix(0.35, 3.85, 1.0 - distAtten) + waveRough;
+      vec3 envSample = textureCubeLodEXT(tSkyCube, normalize(reflDir), reflLod).rgb;
+      reflColor = mix(envSample, uFogColor, clamp((1.0 - distAtten) * 0.34, 0.0, 0.42));
+    }
+    vec3 waterSurfaceCol = mix(bodyCol, reflColor, clamp(fresnel * 0.88, 0.02, 0.90));
 
-    // Specular sun glints attenuated cleanly over distance
+    // Specular sun glints attenuated over distance & grazing angle
     vec3 halfVec = normalize(uSunDir + viewDir);
-    float specPow = mix(96.0, 28.0, 1.0 - distAtten);
+    float specPow = mix(116.0, 26.0, 1.0 - distAtten);
     float spec = pow(max(dot(waveN, halfVec), 0.0), specPow);
-    waterSurfaceCol += uSunColor * spec * (0.72 * distAtten + 0.14);
+    float grazeMask = smoothstep(0.02, 0.30, NdotV);
+    waterSurfaceCol += uSunColor * spec * (0.72 * distAtten + 0.12) * grazeMask;
+
+    if (uUseReflFoam > 0.5) {
+      float fTexA = texture2D(uImpastoMap, vWorldPos.xz * 0.28 - flowDir * phase0 * 1.6).r;
+      float fTexB = texture2D(uImpastoMap, vWorldPos.xz * 0.28 - flowDir * phase1 * 1.6 + vec2(0.41, 0.29)).r;
+      float foamRaw = mix(fTexA, fTexB, flowBlend);
+      float fineBreak = vnoise2(vWorldPos.xz * 2.15 - flowDir * uTime * 0.72);
+      float cellBreak = vnoise2(vWorldPos.xz * 0.62 + vec2(3.1, -1.7));
+      float lacyNoise = smoothstep(0.44, 0.82, foamRaw * 0.62 + fineBreak * 0.38);
+
+      float shoreBand = (1.0 - smoothstep(0.015, 0.19, verticalDepth)) * smoothstep(0.008, 0.045, verticalDepth);
+      float shorePatch = smoothstep(0.32, 0.74, cellBreak) * (0.42 + 0.58 * flowSample.b);
+      float shoreSurge = 0.62 + 0.38 * sin(uTime * 1.75 + vWorldPos.x * 0.35 + vWorldPos.z * 0.28);
+      float shoreFoam = shoreBand * shorePatch * shoreSurge * lacyNoise * 0.68;
+
+      float obsFoam = (1.0 - smoothstep(0.04, 0.32, sdfClear)) * smoothstep(0.32, 1.05, flowMag) * lacyNoise * 0.78;
+      float rapidsFoam = smoothstep(0.56, 0.92, flowSample.b) * smoothstep(0.44, 0.85, foamRaw) * 0.54;
+
+      vec2 plungeVec = vWorldPos.xz - vec2(47.4, -22.6);
+      float plungeSq = dot(plungeVec, plungeVec);
+      float plungeFoam = exp(-plungeSq / 26.0) * (0.36 + 0.64 * lacyNoise) * 0.86;
+
+      float totalFoam = clamp(shoreFoam + obsFoam + rapidsFoam + plungeFoam + wakeFoam * (0.55 + 0.45 * lacyNoise), 0.0, 0.92);
+      vec3 litFoam = vec3(0.92, 0.96, 0.98) * (uSkyColor * 0.34 + uSunColor * 0.54 + vec3(0.22));
+      vec3 foamCol = mix(litFoam, vec3(0.46, 0.60, 0.76), uNightFactor * 0.72);
+      waterSurfaceCol = mix(waterSurfaceCol, foamCol, totalFoam);
+    }
 
     // Smooth shoreline feathering & depth-based alpha
     float shoreFeather = uHasOpaqueCopy > 0.5

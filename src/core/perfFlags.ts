@@ -18,6 +18,7 @@ export interface PerfFlags {
   opt_governor_ui_audio: boolean;
   feat_water_scene_copy: boolean;
   feat_water_refraction_absorption: boolean;
+  feat_water_reflections_foam_wakes: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -32,6 +33,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   opt_governor_ui_audio: true,
   feat_water_scene_copy: true,
   feat_water_refraction_absorption: true,
+  feat_water_reflections_foam_wakes: true,
 };
 
 function resolveFlags(): PerfFlags {

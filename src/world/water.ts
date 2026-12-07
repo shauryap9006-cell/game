@@ -2,9 +2,15 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { PERF_FLAGS } from '../core/perfFlags';
 import { WATER_RENDER_LAYER, WaterSharedTargets } from '../core/postprocess';
+import { QualityPreset } from '../core/types';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
-import { WATER_FRAGMENT_SHADER, WATER_VERTEX_SHADER } from '../shaders/water.glsl';
+import {
+  WAKE_SIM_FRAGMENT_SHADER,
+  WAKE_SIM_VERTEX_SHADER,
+  WATER_FRAGMENT_SHADER,
+  WATER_VERTEX_SHADER,
+} from '../shaders/water.glsl';
 import { BrushTextureSet } from '../textures/brushAtlas';
 import {
   BRIDGE_ARCH_HEIGHT,
@@ -60,6 +66,16 @@ export class PaintedWaterSystem {
   private readonly waterfallMeshes: THREE.Mesh[] = [];
   private readonly waterMaterials: THREE.ShaderMaterial[] = [];
   private readonly _dummy = new THREE.Object3D();
+  private readonly _tmpClearColor = new THREE.Color();
+  private wakeRTs: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget] | null = null;
+  private wakeReadIdx = 0;
+  private wakeCleared = false;
+  private wakeAnchorX = 0;
+  private wakeAnchorZ = 0;
+  private wakeScene: THREE.Scene | null = null;
+  private wakeCam: THREE.OrthographicCamera | null = null;
+  private wakeMat: THREE.ShaderMaterial | null = null;
+  private readonly koiWorldPos: Array<{ x: number; z: number }> = [];
 
   constructor(scene: THREE.Scene, shared: SharedPainterlyUniforms, brushes: BrushTextureSet) {
     const fallbackFlow = this.bag.add(
@@ -77,7 +93,9 @@ export class PaintedWaterSystem {
     fallbackNorm.needsUpdate = true;
 
     const usePhysical = PERF_FLAGS.feat_water_refraction_absorption;
+    const useReflFoam = PERF_FLAGS.feat_water_reflections_foam_wakes;
     const flowBounds = new THREE.Vector4(-20.0, -45.0, 1.0 / 330.0, 1.0 / 370.0);
+    const wakeBounds = new THREE.Vector4(-16.0, -16.0, 1.0 / 32.0, 1.0 / 32.0);
     const waterMat = this.bag.add(
       new THREE.ShaderMaterial({
         uniforms: {
@@ -87,13 +105,19 @@ export class PaintedWaterSystem {
           tNormalMapB: { value: fallbackNorm },
           tOpaqueColor: { value: null },
           tOpaqueDepth: { value: null },
+          tSkyCube: { value: null },
+          tWakeMap: { value: fallbackFlow },
           uFlowBounds: { value: flowBounds },
+          uWakeBounds: { value: wakeBounds },
           uScreenSize: { value: new THREE.Vector2(1280, 720) },
           uCameraNear: { value: 0.15 },
           uCameraFar: { value: 1050.0 },
           uHasOpaqueCopy: { value: 0.0 },
           uUseFlowMap: { value: PERF_FLAGS.feat_water_scene_copy ? 1.0 : 0.0 },
           uUsePhysicalOptics: { value: usePhysical ? 1.0 : 0.0 },
+          uUseSkyCube: { value: 0.0 },
+          uUseWakeSim: { value: 0.0 },
+          uUseReflFoam: { value: useReflFoam ? 1.0 : 0.0 },
           uDiscardInLake: { value: usePhysical ? 1.0 : 0.0 },
           uTime: shared.uTime,
           uFlowSpeed: { value: 1.15 },
@@ -117,6 +141,7 @@ export class PaintedWaterSystem {
     lakeMat.uniforms.uFlowSpeed.value = 0.24;
     lakeMat.uniforms.uDiscardInLake.value = 0.0;
     lakeMat.uniforms.uFlowBounds.value = flowBounds;
+    lakeMat.uniforms.uWakeBounds.value = wakeBounds;
     lakeMat.uniforms.uTime = shared.uTime;
     lakeMat.uniforms.uSunDir = shared.uSunDir;
     lakeMat.uniforms.uSunColor = shared.uSunColor;
@@ -126,6 +151,50 @@ export class PaintedWaterSystem {
     lakeMat.uniforms.uFogDensity = shared.uFogDensity;
     lakeMat.uniforms.uNightFactor = shared.uNightFactor;
     this.waterMaterials.push(waterMat, lakeMat);
+
+    if (useReflFoam) {
+      const wakeOpts: THREE.RenderTargetOptions = {
+        format: THREE.RGBAFormat,
+        type: THREE.HalfFloatType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        wrapS: THREE.ClampToEdgeWrapping,
+        wrapT: THREE.ClampToEdgeWrapping,
+        depthBuffer: false,
+        stencilBuffer: false,
+        generateMipmaps: false,
+      };
+      const rtA = this.bag.add(new THREE.WebGLRenderTarget(128, 128, wakeOpts));
+      const rtB = this.bag.add(new THREE.WebGLRenderTarget(128, 128, wakeOpts));
+      this.wakeRTs = [rtA, rtB];
+      this.wakeScene = new THREE.Scene();
+      this.wakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const quadGeo = this.bag.add(new THREE.PlaneGeometry(2, 2));
+      this.wakeMat = this.bag.add(
+        new THREE.ShaderMaterial({
+          uniforms: {
+            tPrevWake: { value: rtA.texture },
+            uShiftUv: { value: new THREE.Vector2(0, 0) },
+            uTexelStep: { value: 1.0 / 128.0 },
+            uDamping: { value: 0.968 },
+            uHeroLocalUv: { value: new THREE.Vector2(0.5, 0.5) },
+            uHeroImpulse: { value: 0.0 },
+            uPlungeLocalUv: { value: new THREE.Vector2(-10, -10) },
+            uPlungeStrength: { value: 0.0 },
+            uKoiUv0: { value: new THREE.Vector2(-10, -10) },
+            uKoiUv1: { value: new THREE.Vector2(-10, -10) },
+            uKoiActive0: { value: 0.0 },
+            uKoiActive1: { value: 0.0 },
+            uTime: shared.uTime,
+          },
+          vertexShader: WAKE_SIM_VERTEX_SHADER,
+          fragmentShader: WAKE_SIM_FRAGMENT_SHADER,
+          depthTest: false,
+          depthWrite: false,
+        })
+      );
+      this.wakeScene.add(new THREE.Mesh(quadGeo, this.wakeMat));
+    }
 
     if (PERF_FLAGS.feat_water_scene_copy && typeof window !== 'undefined') {
       const texLoader = new THREE.TextureLoader();
@@ -931,6 +1000,118 @@ export class PaintedWaterSystem {
     }
   }
 
+  public setSkyCubemap(cube: THREE.CubeTexture | null): void {
+    const active = cube && PERF_FLAGS.feat_water_reflections_foam_wakes ? 1.0 : 0.0;
+    for (const m of this.waterMaterials) {
+      m.uniforms.tSkyCube.value = cube;
+      m.uniforms.uUseSkyCube.value = active;
+    }
+  }
+
+  public stepWakeSimulation(
+    renderer: THREE.WebGLRenderer,
+    simTime: number,
+    heroPos: THREE.Vector3,
+    heroSpeed: number,
+    quality: QualityPreset
+  ): void {
+    const allowWake =
+      PERF_FLAGS.feat_water_reflections_foam_wakes &&
+      (quality === 'high' || quality === 'ultra') &&
+      this.wakeRTs !== null &&
+      this.wakeMat !== null &&
+      this.wakeScene !== null &&
+      this.wakeCam !== null;
+    if (!allowWake) {
+      for (const m of this.waterMaterials) {
+        m.uniforms.uUseWakeSim.value = 0.0;
+      }
+      return;
+    }
+
+    const rts = this.wakeRTs!;
+    const prevTarget = renderer.getRenderTarget();
+    const prevAutoClear = renderer.autoClear;
+    const prevClearColor = renderer.getClearColor(this._tmpClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
+
+    if (!this.wakeCleared) {
+      renderer.setClearColor(0x000000, 0);
+      renderer.setRenderTarget(rts[0]);
+      renderer.clearColor();
+      renderer.setRenderTarget(rts[1]);
+      renderer.clearColor();
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+      this.wakeCleared = true;
+      this.wakeAnchorX = Math.floor(heroPos.x / 0.25) * 0.25;
+      this.wakeAnchorZ = Math.floor(heroPos.z / 0.25) * 0.25;
+    }
+
+    const texelSize = 32.0 / 128.0; // 0.25 m
+    const nextAnchorX = Math.floor(heroPos.x / texelSize) * texelSize;
+    const nextAnchorZ = Math.floor(heroPos.z / texelSize) * texelSize;
+    const dx = nextAnchorX - this.wakeAnchorX;
+    const dz = nextAnchorZ - this.wakeAnchorZ;
+    this.wakeAnchorX = nextAnchorX;
+    this.wakeAnchorZ = nextAnchorZ;
+
+    const minX = nextAnchorX - 16.0;
+    const minZ = nextAnchorZ - 16.0;
+    const invSpan = 1.0 / 32.0;
+
+    const u = this.wakeMat!.uniforms;
+    const readRT = rts[this.wakeReadIdx];
+    const writeIdx = 1 - this.wakeReadIdx;
+    const writeRT = rts[writeIdx];
+
+    u.tPrevWake.value = readRT.texture;
+    (u.uShiftUv.value as THREE.Vector2).set(dx * invSpan, dz * invSpan);
+    u.uTime.value = simTime;
+
+    const inWaterDepth = WATER_LEVEL + 0.40 - heroPos.y;
+    const hU = (heroPos.x - minX) * invSpan;
+    const hV = (heroPos.z - minZ) * invSpan;
+    (u.uHeroLocalUv.value as THREE.Vector2).set(hU, hV);
+    u.uHeroImpulse.value = inWaterDepth > 0 && heroSpeed > 0.22 ? Math.min(0.28, 0.06 + heroSpeed * 0.032) : 0.0;
+
+    const pU = (47.4 - minX) * invSpan;
+    const pV = (-22.6 - minZ) * invSpan;
+    (u.uPlungeLocalUv.value as THREE.Vector2).set(pU, pV);
+    u.uPlungeStrength.value = pU > -0.15 && pU < 1.15 && pV > -0.15 && pV < 1.15 ? 1.0 : 0.0;
+
+    let koiFound = 0;
+    u.uKoiActive0.value = 0.0;
+    u.uKoiActive1.value = 0.0;
+    for (let i = 0; i < this.koiWorldPos.length && koiFound < 2; i++) {
+      const kp = this.koiWorldPos[i];
+      const ku = (kp.x - minX) * invSpan;
+      const kv = (kp.z - minZ) * invSpan;
+      if (ku > 0.04 && ku < 0.96 && kv > 0.04 && kv < 0.96) {
+        if (koiFound === 0) {
+          (u.uKoiUv0.value as THREE.Vector2).set(ku, kv);
+          u.uKoiActive0.value = 1.0;
+        } else {
+          (u.uKoiUv1.value as THREE.Vector2).set(ku, kv);
+          u.uKoiActive1.value = 1.0;
+        }
+        koiFound++;
+      }
+    }
+
+    renderer.autoClear = false;
+    renderer.setRenderTarget(writeRT);
+    renderer.render(this.wakeScene!, this.wakeCam!);
+    renderer.setRenderTarget(prevTarget);
+    renderer.autoClear = prevAutoClear;
+
+    this.wakeReadIdx = writeIdx;
+    for (const m of this.waterMaterials) {
+      m.uniforms.tWakeMap.value = writeRT.texture;
+      (m.uniforms.uWakeBounds.value as THREE.Vector4).set(minX, minZ, invSpan, invSpan);
+      m.uniforms.uUseWakeSim.value = 1.0;
+    }
+  }
+
   public update(time: number, cameraPos: THREE.Vector3): void {
     for (let i = 0; i < this.splashMeta.length; i++) {
       const m = this.splashMeta[i];
@@ -973,6 +1154,12 @@ export class PaintedWaterSystem {
         const ang = time * k.speed + k.phase;
         const x = k.centerX + Math.cos(ang) * k.radiusX;
         const z = k.centerZ + Math.sin(ang) * k.radiusZ;
+        if (this.koiWorldPos[i]) {
+          this.koiWorldPos[i].x = x;
+          this.koiWorldPos[i].z = z;
+        } else {
+          this.koiWorldPos[i] = { x, z };
+        }
         // Occasional playful sunlit water leap every ~11s staggered per fish
         const leapCycle = (time * 0.09 + k.leapOffset) % 1;
         const leaping = leapCycle < 0.11;

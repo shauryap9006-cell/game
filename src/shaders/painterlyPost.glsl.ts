@@ -108,7 +108,7 @@ export const PainterlyPostShader = {
       #ifdef USE_OPTIMIZED_KUWAHARA
         for (int j = -2; j <= 2; j++) {
           for (int i = -2; i <= 2; i++) {
-            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 c = clamp(texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb, vec3(0.0), vec3(16.0));
             vec3 tc = c / (1.0 + max(0.0, luma(c)));
             vec3 tc2 = tc * tc;
             if (i <= 0 && j <= 0) { m0 += c; sq0 += tc2; }
@@ -120,7 +120,7 @@ export const PainterlyPostShader = {
       #else
         for (int j = -2; j <= 0; j++) {
           for (int i = -2; i <= 0; i++) {
-            vec3 c = texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb;
+            vec3 c = clamp(texture2D(tDiffuse, clamp(uv + float(i) * uStep + float(j) * vStep, uvMin, uvMax)).rgb, vec3(0.0), vec3(16.0));
             vec3 tc = c / (1.0 + max(0.0, luma(c)));
             m0 += c; sq0 += tc * tc;
           }
@@ -225,8 +225,9 @@ export const PainterlyPostShader = {
       color = mix(color, color * mix(vec3(1.0), paper, 0.16), inten * 0.20 * (1.0 - hdrPreserve * 0.75));
 
       // Painterly color grading: linear-space lifted indigo blacks + gently boosted midtone vibrance
+      color = max(color, vec3(0.0));
       float lum = luma(color);
-      color = mix(vec3(lum), color, 1.0 + 0.16 * inten);
+      color = max(mix(vec3(lum), color, 1.0 + 0.16 * inten), vec3(0.0));
       color = max(color, vec3(0.0045, 0.0040, 0.0085) * inten + color * (1.0 - 0.02 * inten));
 
       // Soft warm-edge gallery vignette
@@ -234,7 +235,7 @@ export const PainterlyPostShader = {
       float vig = smoothstep(1.20, 0.42, length(vigCoord));
       color *= mix(1.0, 0.85 + 0.15 * vig, 0.50 + 0.25 * inten);
 
-      gl_FragColor = vec4(color, 1.0);
+      gl_FragColor = vec4(clamp(color, vec3(0.0), vec3(16.0)), 1.0);
     }
   `,
 };

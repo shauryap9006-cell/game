@@ -289,6 +289,7 @@ export class GameEngine {
             Object.assign(polled, synInput);
             this.stepPlaying(FIXED_DT, polled);
             if (!this.contextLost) {
+              this.syncWaterGraphics();
               if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled && this.world?.sky?.consumeShadowNeedsUpdate(true)) {
                 this.renderer.shadowMap.needsUpdate = true;
               }
@@ -916,6 +917,7 @@ export class GameEngine {
     }
 
     if (!this.contextLost) {
+      this.syncWaterGraphics();
       if (PERF_FLAGS.opt_shadow_cull_cache && this.renderer.shadowMap.enabled && this.world?.sky?.consumeShadowNeedsUpdate(this.mode === 'playing')) {
         this.renderer.shadowMap.needsUpdate = true;
       }
@@ -1423,6 +1425,21 @@ export class GameEngine {
       }
     }
   };
+
+  private syncWaterGraphics(): void {
+    if (!this.world || !PERF_FLAGS.feat_water_reflections_foam_wakes) return;
+    const cube = this.world.sky.updateEnvCubemap(this.renderer, this.settings.timeOfDay);
+    this.world.water.setSkyCubemap(cube);
+    const st = this.controller?.state;
+    const heroSpeed = st && this.mode === 'playing' ? Math.hypot(st.vx, st.vz) : 0;
+    this.world.water.stepWakeSimulation(
+      this.renderer,
+      this.simTime,
+      this._heroPos,
+      heroSpeed,
+      this.settings.quality
+    );
+  }
 
   public dispose(): void {
     this.disposed = true;

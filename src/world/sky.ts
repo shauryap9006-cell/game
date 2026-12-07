@@ -154,6 +154,12 @@ export class SkyAndLighting {
   private readonly lastShadowSunDir = new THREE.Vector3();
   private shadowDirty = true;
   private shadowFrameTick = 0;
+  private skyCubeRT: THREE.WebGLCubeRenderTarget | null = null;
+  private skyCubeCam: THREE.CubeCamera | null = null;
+  private skyEnvScene: THREE.Scene | null = null;
+  private skyEnvMat: THREE.ShaderMaterial | null = null;
+  private lastCubeHour = -999;
+  public skyEnvTexture: THREE.CubeTexture | null = null;
 
   constructor(
     scene: THREE.Scene,
@@ -364,8 +370,59 @@ export class SkyAndLighting {
     return `${pad(hh)}:${pad(mm)} · ${period}`;
   }
 
+  public updateEnvCubemap(renderer: THREE.WebGLRenderer, hour: number): THREE.CubeTexture | null {
+    if (!PERF_FLAGS.feat_water_reflections_foam_wakes) return null;
+    if (this.skyCubeRT && Math.abs(hour - this.lastCubeHour) < 0.25) {
+      return this.skyEnvTexture;
+    }
+    if (!this.skyCubeRT) {
+      this.skyCubeRT = new THREE.WebGLCubeRenderTarget(128, {
+        generateMipmaps: true,
+        minFilter: THREE.LinearMipmapLinearFilter,
+        magFilter: THREE.LinearFilter,
+        type: THREE.HalfFloatType,
+      });
+      this.skyCubeCam = new THREE.CubeCamera(0.5, 500, this.skyCubeRT);
+      this.skyEnvScene = new THREE.Scene();
+      const envGeo = new THREE.SphereGeometry(20, 24, 16);
+      this.skyEnvMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uImpastoMap: this.skyMat.uniforms.uImpastoMap,
+          uTime: this.skyMat.uniforms.uTime,
+          uSunDir: this.skyMat.uniforms.uSunDir,
+          uZenithColor: this.skyMat.uniforms.uZenithColor,
+          uHorizonColor: this.skyMat.uniforms.uHorizonColor,
+          uCloudLightColor: this.skyMat.uniforms.uCloudLightColor,
+          uCloudShadowColor: this.skyMat.uniforms.uCloudShadowColor,
+          uSunDiscColor: this.skyMat.uniforms.uSunDiscColor,
+          uNightFactor: this.skyMat.uniforms.uNightFactor,
+          uWindDir: this.skyMat.uniforms.uWindDir,
+        },
+        vertexShader: SKY_VERTEX_SHADER,
+        fragmentShader: SKY_FRAGMENT_SHADER,
+        side: THREE.BackSide,
+        depthWrite: false,
+      });
+      const envSphere = new THREE.Mesh(envGeo, this.skyEnvMat);
+      this.skyEnvScene.add(envSphere);
+    }
+    const prevTarget = renderer.getRenderTarget();
+    this.skyCubeCam!.update(renderer, this.skyEnvScene!);
+    renderer.setRenderTarget(prevTarget);
+    this.lastCubeHour = hour;
+    this.skyEnvTexture = this.skyCubeRT.texture;
+    return this.skyEnvTexture;
+  }
+
   public dispose(): void {
     this.skyMesh.geometry.dispose();
     this.skyMat.dispose();
+    if (this.skyEnvScene) {
+      this.skyEnvScene.traverse((o) => {
+        if (o instanceof THREE.Mesh) o.geometry.dispose();
+      });
+    }
+    this.skyEnvMat?.dispose();
+    this.skyCubeRT?.dispose();
   }
 }
