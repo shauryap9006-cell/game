@@ -26,6 +26,8 @@ All external and project-generated models, textures, audio assets, and animation
 | `public/textures/water/river_flow_sdf.png` | CPU-baked offline (`scripts/bake_water_maps.py`, spline tangent + obstacle SDF) | CC0 1.0 Universal / Project-Original |
 | `public/textures/water/water_normal_a.png` | CPU-baked offline (`scripts/bake_water_maps.py`, integer-harmonic Gerstner capillary normal map) | CC0 1.0 Universal / Project-Original |
 | `public/textures/water/water_normal_b.png` | CPU-baked offline (`scripts/bake_water_maps.py`, counter-phase ripple normal map) | CC0 1.0 Universal / Project-Original |
+| `public/textures/water/waterfall_streaks.png` | CPU-baked offline (`scripts/bake_water_maps.py`, anisotropic FFT filament/churn/spray RGBA) | CC0 1.0 Universal / Project-Original |
+| `public/textures/vfx/mist_atlas.png` | CPU-baked offline (`scripts/bake_water_maps.py`, 4x4 wispy soft mist & spray puff sprite atlas) | CC0 1.0 Universal / Project-Original |
 
 ---
 

@@ -1631,20 +1631,35 @@ export class ForestLandmarks {
   }
 
   private buildWindUpdraftVortices(shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
-    const ringGeo = this.bag.add(new THREE.TorusGeometry(2.6, 0.09, 6, 28));
-    ringGeo.rotateX(Math.PI * 0.5);
-    const windMat = this.bag.add(
-      createPainterlySurfaceMaterial(shared, {
-        baseColor: 0x9ef8f0,
-        accentColor: 0xfff8d4,
-        emissiveColor: 0x62f5dc,
-        emissiveStrength: 0.72,
-        nightEmissiveBoost: 1.8,
-        brushMap: brushes.impastoMap,
-        brushScale: 1.2,
-        rimStrength: 0.6,
-      })
+    const useSubtleRibbons = PERF_FLAGS.feat_waterfall_multilayer_mist;
+    const ringGeo = this.bag.add(
+      useSubtleRibbons
+        ? new THREE.TorusGeometry(2.55, 0.035, 5, 28, Math.PI * 1.35)
+        : new THREE.TorusGeometry(2.6, 0.09, 6, 28)
     );
+    ringGeo.rotateX(Math.PI * 0.5);
+    const windMat: THREE.Material = useSubtleRibbons
+      ? this.bag.add(
+          new THREE.MeshBasicMaterial({
+            color: 0xaef6ee,
+            transparent: true,
+            opacity: 0.30,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+          })
+        )
+      : this.bag.add(
+          createPainterlySurfaceMaterial(shared, {
+            baseColor: 0x9ef8f0,
+            accentColor: 0xfff8d4,
+            emissiveColor: 0x62f5dc,
+            emissiveStrength: 0.72,
+            nightEmissiveBoost: 1.8,
+            brushMap: brushes.impastoMap,
+            brushScale: 1.2,
+            rimStrength: 0.6,
+          })
+        );
 
     for (let u = 0; u < WORLD_UPDRAFTS.length; u++) {
       const zone = WORLD_UPDRAFTS[u];
@@ -1653,6 +1668,7 @@ export class ForestLandmarks {
         const mesh = new THREE.Mesh(ringGeo, windMat);
         mesh.position.set(zone.x, baseY + 2.0 + r * 6.0, zone.z);
         mesh.scale.setScalar(zone.radius / 3.0);
+        if (useSubtleRibbons) mesh.renderOrder = 3;
         this.group.add(mesh);
         this.updraftRings.push({ mesh, baseY, height: zone.height, phase: (u * 0.27 + r / 3) % 1 });
       }

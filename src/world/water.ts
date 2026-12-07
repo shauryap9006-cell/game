@@ -8,6 +8,10 @@ import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import {
   WAKE_SIM_FRAGMENT_SHADER,
   WAKE_SIM_VERTEX_SHADER,
+  WATERFALL_FRAGMENT_SHADER,
+  WATERFALL_MIST_FRAGMENT_SHADER,
+  WATERFALL_MIST_VERTEX_SHADER,
+  WATERFALL_VERTEX_SHADER,
   WATER_FRAGMENT_SHADER,
   WATER_VERTEX_SHADER,
 } from '../shaders/water.glsl';
@@ -65,6 +69,11 @@ export class PaintedWaterSystem {
   private rowboatGroup: THREE.Group | null = null;
   private readonly waterfallMeshes: THREE.Mesh[] = [];
   private readonly waterMaterials: THREE.ShaderMaterial[] = [];
+  private readonly depthConsumerMaterials: THREE.ShaderMaterial[] = [];
+  private readonly waterfallMaterials: THREE.ShaderMaterial[] = [];
+  private mistMat: THREE.ShaderMaterial | null = null;
+  private plungeBoilMesh: THREE.Mesh | null = null;
+  private splashMaxCount = 48;
   private readonly _dummy = new THREE.Object3D();
   private readonly _tmpClearColor = new THREE.Color();
   private wakeRTs: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget] | null = null;
@@ -233,6 +242,41 @@ export class PaintedWaterSystem {
         loadWaterNorm('/textures/water/water_normal_a.png', 'tNormalMapA');
         loadWaterNorm('/textures/water/water_normal_b.png', 'tNormalMapB');
       }
+      if (PERF_FLAGS.feat_waterfall_multilayer_mist) {
+        texLoader.load('/textures/water/waterfall_streaks.png', (tex) => {
+          tex.flipY = false;
+          tex.colorSpace = THREE.NoColorSpace;
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.RepeatWrapping;
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.generateMipmaps = true;
+          tex.needsUpdate = true;
+          this.bag.add(tex);
+          for (const wfMat of this.waterfallMaterials) {
+            if (wfMat.uniforms.tWaterfallStreaks) {
+              wfMat.uniforms.tWaterfallStreaks.value = tex;
+            }
+            if (wfMat.uniforms.uUseStreaksMap) {
+              wfMat.uniforms.uUseStreaksMap.value = 1.0;
+            }
+          }
+        });
+        texLoader.load('/textures/vfx/mist_atlas.png', (tex) => {
+          tex.flipY = false;
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.wrapS = THREE.ClampToEdgeWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.generateMipmaps = true;
+          tex.needsUpdate = true;
+          this.bag.add(tex);
+          if (this.mistMat) {
+            this.mistMat.uniforms.tMistAtlas.value = tex;
+          }
+        });
+      }
     }
 
     // Spline-aligned stream ribbon: channel-fitted on narrow bends, widened smoothly around Whispering Pond
@@ -279,21 +323,61 @@ export class PaintedWaterSystem {
     this.buildPondLilies(shared, brushes);
     this.buildPondKoi(shared, brushes);
 
+    const useMultiMist = PERF_FLAGS.feat_waterfall_multilayer_mist;
     const puffGeo = this.bag.add(new THREE.PlaneGeometry(1.45, 1.45));
-    const puffMat = this.bag.add(
-      new THREE.MeshBasicMaterial({
-        map: brushes.softParticleMap,
-        color: 0xeef8ff,
-        transparent: true,
-        opacity: 0.42,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    const puffCount = 28;
+    const puffCount = useMultiMist ? 48 : 28;
+    this.splashMaxCount = puffCount;
+    let puffMat: THREE.Material;
+    if (useMultiMist) {
+      const mistParams = new Float32Array(puffCount * 4);
+      for (let i = 0; i < puffCount; i++) {
+        mistParams[i * 4 + 0] = (i * 5) % 16;
+        mistParams[i * 4 + 1] = (i * 0.37) % 1;
+        mistParams[i * 4 + 2] = 0.72 + ((i * 7) % 5) * 0.08;
+        mistParams[i * 4 + 3] = (i * 1.13) % (Math.PI * 2);
+      }
+      puffGeo.setAttribute('aMistParam', new THREE.InstancedBufferAttribute(mistParams, 4));
+      this.mistMat = this.bag.add(
+        new THREE.ShaderMaterial({
+          uniforms: {
+            tMistAtlas: { value: brushes.softParticleMap },
+            tOpaqueDepth: { value: null },
+            uScreenSize: { value: new THREE.Vector2(1280, 720) },
+            uCameraNear: { value: 0.15 },
+            uCameraFar: { value: 1050.0 },
+            uHasOpaqueCopy: { value: 0.0 },
+            uTime: shared.uTime,
+            uPlungeCenter: { value: new THREE.Vector3(47.4, WATER_LEVEL + 0.15, -22.6) },
+            uSunColor: shared.uSunColor,
+            uSkyColor: shared.uSkyColor,
+            uFogColor: shared.uFogColor,
+            uNightFactor: shared.uNightFactor,
+          },
+          vertexShader: WATERFALL_MIST_VERTEX_SHADER,
+          fragmentShader: WATERFALL_MIST_FRAGMENT_SHADER,
+          transparent: true,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      this.depthConsumerMaterials.push(this.mistMat);
+      puffMat = this.mistMat;
+    } else {
+      puffMat = this.bag.add(
+        new THREE.MeshBasicMaterial({
+          map: brushes.softParticleMap,
+          color: 0xeef8ff,
+          transparent: true,
+          opacity: 0.42,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+    }
+
     this.splashSprites = new THREE.InstancedMesh(puffGeo, puffMat, puffCount);
     if (PERF_FLAGS.opt_draw_batching_culling) {
-      this.splashSprites.boundingSphere = new THREE.Sphere(new THREE.Vector3(47.4, WATER_LEVEL + 1.5, -22.6), 9.0);
+      this.splashSprites.boundingSphere = new THREE.Sphere(new THREE.Vector3(47.4, WATER_LEVEL + 1.5, -22.6), 11.0);
       this.splashSprites.frustumCulled = true;
       this.splashSprites.matrixAutoUpdate = false;
     } else {
@@ -305,8 +389,8 @@ export class PaintedWaterSystem {
       this.splashMeta.push({
         baseAngle: (i / puffCount) * Math.PI * 2,
         phase: (i * 0.37) % 1,
-        radius: 0.9 + (i % 5) * 0.72,
-        speed: 0.45 + (i % 4) * 0.14,
+        radius: 0.8 + (i % 6) * 0.72,
+        speed: 0.34 + (i % 5) * 0.09,
       });
     }
     this.group.add(this.splashSprites);
@@ -314,6 +398,7 @@ export class PaintedWaterSystem {
     if (PERF_FLAGS.feat_water_scene_copy) {
       for (const wf of this.waterfallMeshes) wf.layers.set(WATER_RENDER_LAYER);
       for (const rp of this.ripples) rp.mesh.layers.set(WATER_RENDER_LAYER);
+      if (this.plungeBoilMesh) this.plungeBoilMesh.layers.set(WATER_RENDER_LAYER);
     }
 
     if (PERF_FLAGS.opt_draw_batching_culling) {
@@ -321,12 +406,14 @@ export class PaintedWaterSystem {
       for (const wf of this.waterfallMeshes) skipNodes.add(wf);
       for (const rp of this.ripples) skipNodes.add(rp.mesh);
       for (const lp of this.lilyPads) skipNodes.add(lp.mesh);
+      if (this.plungeBoilMesh) skipNodes.add(this.plungeBoilMesh);
       if (this.rowboatGroup) skipNodes.add(this.rowboatGroup);
       if (this.koiInst) skipNodes.add(this.koiInst);
       consolidateStaticMeshesByMaterial(this.group, skipNodes, this.bag, 140);
       waterMesh.matrixAutoUpdate = false;
       lakeMesh.matrixAutoUpdate = false;
       for (const wf of this.waterfallMeshes) wf.matrixAutoUpdate = false;
+      if (this.plungeBoilMesh) this.plungeBoilMesh.matrixAutoUpdate = false;
       this.group.matrixAutoUpdate = false;
     }
 
@@ -338,8 +425,46 @@ export class PaintedWaterSystem {
     brushes: BrushTextureSet,
     tintBoost: number,
     scrollSpeed: number,
-    alphaScale: number
+    alphaScale: number,
+    layerIndex = 0
   ): THREE.ShaderMaterial {
+    if (PERF_FLAGS.feat_waterfall_multilayer_mist) {
+      const mat = this.bag.add(
+        new THREE.ShaderMaterial({
+          uniforms: {
+            uImpastoMap: { value: brushes.impastoMap },
+            tWaterfallStreaks: { value: brushes.impastoMap },
+            tOpaqueDepth: { value: null },
+            uScreenSize: { value: new THREE.Vector2(1280, 720) },
+            uCameraNear: { value: 0.15 },
+            uCameraFar: { value: 1050.0 },
+            uHasOpaqueCopy: { value: 0.0 },
+            uUseStreaksMap: { value: 0.0 },
+            uTime: shared.uTime,
+            uSunDir: shared.uSunDir,
+            uSunColor: shared.uSunColor,
+            uSkyColor: shared.uSkyColor,
+            uFogColor: shared.uFogColor,
+            uSunGlowColor: shared.uSunGlowColor,
+            uFogDensity: shared.uFogDensity,
+            uNightFactor: shared.uNightFactor,
+            uTintBoost: { value: tintBoost },
+            uScrollSpeed: { value: scrollSpeed },
+            uAlphaScale: { value: alphaScale },
+            uLayerIndex: { value: layerIndex },
+          },
+          vertexShader: WATERFALL_VERTEX_SHADER,
+          fragmentShader: WATERFALL_FRAGMENT_SHADER,
+          transparent: true,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      this.waterfallMaterials.push(mat);
+      this.depthConsumerMaterials.push(mat);
+      return mat;
+    }
+
     return this.bag.add(
       new THREE.ShaderMaterial({
         uniforms: {
@@ -422,31 +547,159 @@ export class PaintedWaterSystem {
 
   private buildWaterfallAmphitheater(shared: SharedPainterlyUniforms, brushes: BrushTextureSet): void {
     const fallAngle = -0.91;
-    const sheets: Array<{
-      w: number;
-      h: number;
-      arc: number;
-      wave: number;
-      pos: [number, number, number];
-      boost: number;
-      speed: number;
-      alpha: number;
-      order: number;
-    }> = [
-      { w: 6.4, h: 10.4, arc: 2.35, wave: 0.25, pos: [50.1, WATER_LEVEL + 4.85, -24.9], boost: 0.94, speed: 1.15, alpha: 0.95, order: 3 },
-      { w: 5.5, h: 10.6, arc: 2.65, wave: 0.35, pos: [49.75, WATER_LEVEL + 4.9, -24.6], boost: 1.06, speed: 1.38, alpha: 0.78, order: 4 },
-      { w: 4.3, h: 10.2, arc: 2.95, wave: 0.42, pos: [49.45, WATER_LEVEL + 4.75, -24.35], boost: 1.16, speed: 1.62, alpha: 0.52, order: 4 },
-    ];
+    const useMultiMist = PERF_FLAGS.feat_waterfall_multilayer_mist;
 
-    for (const s of sheets) {
-      const geo = this.createCascadeSheetGeometry(s.w, s.h, s.arc, s.wave);
-      const mat = this.createWaterfallShader(shared, brushes, s.boost, s.speed, s.alpha);
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(...s.pos);
-      mesh.rotation.y = fallAngle;
-      mesh.renderOrder = s.order;
-      this.group.add(mesh);
-      this.waterfallMeshes.push(mesh);
+    if (useMultiMist) {
+      const multiSheets: Array<{
+        w: number;
+        h: number;
+        arc: number;
+        wave: number;
+        pos: [number, number, number];
+        boost: number;
+        speed: number;
+        alpha: number;
+        order: number;
+        layerIdx: number;
+      }> = [
+        { w: 6.2, h: 10.7, arc: 2.85, wave: 0.22, pos: [50.45, WATER_LEVEL + 4.45, -25.35], boost: 0.90, speed: 1.05, alpha: 0.92, order: 3, layerIdx: 0 },
+        { w: 5.4, h: 10.6, arc: 3.15, wave: 0.30, pos: [50.05, WATER_LEVEL + 4.45, -24.98], boost: 0.98, speed: 1.28, alpha: 0.78, order: 4, layerIdx: 1 },
+        { w: 4.3, h: 10.4, arc: 3.45, wave: 0.38, pos: [49.70, WATER_LEVEL + 4.35, -24.65], boost: 1.04, speed: 1.54, alpha: 0.56, order: 4, layerIdx: 2 },
+      ];
+
+      const sinA = Math.sin(fallAngle);
+      const cosA = Math.cos(fallAngle);
+      for (const s of multiSheets) {
+        const geo = this.bag.add(new THREE.PlaneGeometry(s.w, s.h, 16, 26));
+        const pos = geo.attributes.position as THREE.BufferAttribute;
+        for (let i = 0; i < pos.count; i++) {
+          const lx = pos.getX(i);
+          const ly = pos.getY(i);
+          const tTop = (ly + s.h * 0.5) / s.h; // 1 = crest lip, 0 = plunge bottom
+          const dropT = Math.max(0, Math.min(1, 1 - tTop));
+          // Parabolic ballistic throw arching forward from crest lip toward +Z_local (pond)
+          let lz = Math.sin(dropT * Math.PI * 0.52) * s.arc - 0.35 + Math.cos((lx / s.w) * Math.PI) * s.wave;
+
+          // Ensure zero terrain cliff face triangles ever pierce the crest or drop sheet
+          const wx0 = s.pos[0] + lx * cosA + lz * sinA;
+          const wy0 = s.pos[1] + ly;
+          const wz0 = s.pos[2] - lx * sinA + lz * cosA;
+          const terrY = getTerrainHeight(wx0, wz0);
+          if (wy0 < terrY + 0.32 && tTop > 0.16) {
+            const liftForward = Math.min(1.85, (terrY + 0.32 - wy0) * 0.65);
+            lz += liftForward;
+          }
+          pos.setZ(i, lz);
+        }
+        geo.computeVertexNormals();
+        const mat = this.createWaterfallShader(shared, brushes, s.boost, s.speed, s.alpha, s.layerIdx);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(...s.pos);
+        mesh.rotation.y = fallAngle;
+        mesh.renderOrder = s.order;
+        this.group.add(mesh);
+        this.waterfallMeshes.push(mesh);
+      }
+
+      // Low aerated plunge boil collar swirling smoothly at the impact pool
+      const boilGeo = this.bag.add(new THREE.CylinderGeometry(2.6, 4.4, 0.72, 24, 2, true));
+      const boilMat = this.bag.add(
+        new THREE.ShaderMaterial({
+          uniforms: {
+            tWaterfallStreaks: { value: brushes.impastoMap },
+            tOpaqueDepth: { value: null },
+            uScreenSize: { value: new THREE.Vector2(1280, 720) },
+            uCameraNear: { value: 0.15 },
+            uCameraFar: { value: 1050.0 },
+            uHasOpaqueCopy: { value: 0.0 },
+            uTime: shared.uTime,
+            uSunColor: shared.uSunColor,
+            uSkyColor: shared.uSkyColor,
+            uFogColor: shared.uFogColor,
+            uNightFactor: shared.uNightFactor,
+          },
+          vertexShader: /* glsl */ `
+            varying vec2 vUv;
+            varying float vViewZ;
+            void main() {
+              vUv = uv;
+              vec4 mv = viewMatrix * modelMatrix * vec4(position, 1.0);
+              vViewZ = -mv.z;
+              gl_Position = projectionMatrix * mv;
+            }
+          `,
+          fragmentShader: /* glsl */ `
+            #include <packing>
+            uniform sampler2D tWaterfallStreaks;
+            uniform sampler2D tOpaqueDepth;
+            uniform vec2 uScreenSize;
+            uniform float uCameraNear;
+            uniform float uCameraFar;
+            uniform float uHasOpaqueCopy;
+            uniform float uTime;
+            uniform vec3 uSunColor;
+            uniform vec3 uSkyColor;
+            uniform float uNightFactor;
+            varying vec2 vUv;
+            varying float vViewZ;
+            void main() {
+              vec4 nA = texture2D(tWaterfallStreaks, vec2(vUv.x * 3.0 + uTime * 0.22, vUv.y * 1.4 - uTime * 0.95));
+              vec4 nB = texture2D(tWaterfallStreaks, vec2(vUv.x * 4.5 - uTime * 0.18, vUv.y * 1.8 - uTime * 1.25));
+              float boil = smoothstep(0.28, 0.82, nA.g * 0.55 + nB.b * 0.45);
+              float fadeV = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.48, vUv.y);
+              float soft = 1.0;
+              if (uHasOpaqueCopy > 0.5) {
+                vec2 sUv = clamp(gl_FragCoord.xy / max(uScreenSize, vec2(1.0)), vec2(0.001), vec2(0.999));
+                float rawZ = texture2D(tOpaqueDepth, sUv).x;
+                float sceneZ = rawZ >= 0.9999 ? uCameraFar : -perspectiveDepthToViewZ(rawZ, uCameraNear, uCameraFar);
+                soft = clamp((sceneZ - vViewZ) * 1.35, 0.0, 1.0);
+              }
+              float alpha = boil * fadeV * soft * 0.56;
+              if (alpha < 0.01) discard;
+              vec3 foam = mix(vec3(0.86, 0.94, 0.98) * (uSkyColor * 0.4 + uSunColor * 0.45 + vec3(0.22)), vec3(0.42, 0.58, 0.76), uNightFactor * 0.72);
+              gl_FragColor = vec4(foam, alpha);
+              #include <tonemapping_fragment>
+              #include <colorspace_fragment>
+            }
+          `,
+          transparent: true,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      this.waterfallMaterials.push(boilMat);
+      this.depthConsumerMaterials.push(boilMat);
+      this.plungeBoilMesh = new THREE.Mesh(boilGeo, boilMat);
+      this.plungeBoilMesh.position.set(47.4, WATER_LEVEL + 0.22, -22.6);
+      this.plungeBoilMesh.renderOrder = 4;
+      this.group.add(this.plungeBoilMesh);
+    } else {
+      const sheets: Array<{
+        w: number;
+        h: number;
+        arc: number;
+        wave: number;
+        pos: [number, number, number];
+        boost: number;
+        speed: number;
+        alpha: number;
+        order: number;
+      }> = [
+        { w: 6.4, h: 10.4, arc: 2.35, wave: 0.25, pos: [50.1, WATER_LEVEL + 4.85, -24.9], boost: 0.94, speed: 1.15, alpha: 0.95, order: 3 },
+        { w: 5.5, h: 10.6, arc: 2.65, wave: 0.35, pos: [49.75, WATER_LEVEL + 4.9, -24.6], boost: 1.06, speed: 1.38, alpha: 0.78, order: 4 },
+        { w: 4.3, h: 10.2, arc: 2.95, wave: 0.42, pos: [49.45, WATER_LEVEL + 4.75, -24.35], boost: 1.16, speed: 1.62, alpha: 0.52, order: 4 },
+      ];
+
+      for (const s of sheets) {
+        const geo = this.createCascadeSheetGeometry(s.w, s.h, s.arc, s.wave);
+        const mat = this.createWaterfallShader(shared, brushes, s.boost, s.speed, s.alpha);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(...s.pos);
+        mesh.rotation.y = fallAngle;
+        mesh.renderOrder = s.order;
+        this.group.add(mesh);
+        this.waterfallMeshes.push(mesh);
+      }
     }
 
     const cliffMat = this.bag.add(
@@ -459,6 +712,14 @@ export class PaintedWaterSystem {
       })
     );
     const cliffGeo = this.bag.add(createChiseledRockGeometry(2, 3.1, 0.85));
+    if (useMultiMist) {
+      // Wet sculpted basalt lip weir sitting neatly behind top spillway crest
+      addPaintedMesh(this.group, cliffGeo, cliffMat, this.bag, {
+        position: [52.65, WATER_LEVEL + 7.55, -27.45],
+        scale: [3.4, 1.15, 2.8],
+        rotation: [0.1, fallAngle + 0.15, 0],
+      });
+    }
     const cliffRocks: Array<[number, number, number, number, number, number]> = [
       [54.6, WATER_LEVEL + 8.9, -28.4, 3.8, 2.3, 3.4],
       [51.4, WATER_LEVEL + 8.7, -30.5, 3.4, 2.5, 3.1],
@@ -1018,7 +1279,7 @@ export class PaintedWaterSystem {
   }
 
   public setSharedWaterTargets(targets: WaterSharedTargets): void {
-    for (const m of this.waterMaterials) {
+    for (const m of [...this.waterMaterials, ...this.depthConsumerMaterials]) {
       m.uniforms.tOpaqueColor = targets.tOpaqueColor;
       m.uniforms.tOpaqueDepth = targets.tOpaqueDepth;
       m.uniforms.uScreenSize = targets.uScreenSize;
@@ -1050,6 +1311,10 @@ export class PaintedWaterSystem {
       this.wakeMat !== null &&
       this.wakeScene !== null &&
       this.wakeCam !== null;
+    if (PERF_FLAGS.feat_waterfall_multilayer_mist) {
+      this.splashSprites.count =
+        quality === 'low' ? 16 : quality === 'medium' ? 28 : this.splashMaxCount;
+    }
     if (!allowWake) {
       for (const m of this.waterMaterials) {
         m.uniforms.uUseWakeSim.value = 0.0;
@@ -1141,17 +1406,25 @@ export class PaintedWaterSystem {
   }
 
   public update(time: number, cameraPos: THREE.Vector3): void {
-    for (let i = 0; i < this.splashMeta.length; i++) {
+    const useMultiMist = PERF_FLAGS.feat_waterfall_multilayer_mist;
+    const activePuffs = this.splashSprites.count;
+    for (let i = 0; i < activePuffs; i++) {
       const m = this.splashMeta[i];
       const life = (time * m.speed + m.phase) % 1;
-      const rad = m.radius + life * 2.5;
+      const rad = m.radius + life * (useMultiMist ? 3.2 : 2.5);
       const x = 47.4 + Math.cos(m.baseAngle + life * 0.8) * rad;
       const z = -22.6 + Math.sin(m.baseAngle + life * 0.8) * rad;
-      const y = WATER_LEVEL + 0.35 + Math.sin(life * Math.PI) * 2.05;
-      const scale = (0.7 + life * 1.55) * (1 - life * 0.35);
+      const y = useMultiMist
+        ? WATER_LEVEL + 0.25 + life * 3.1 + Math.sin(life * Math.PI) * 0.85
+        : WATER_LEVEL + 0.35 + Math.sin(life * Math.PI) * 2.05;
+      const scale = useMultiMist ? 1.55 + life * 2.35 : (0.7 + life * 1.55) * (1 - life * 0.35);
 
       this._dummy.position.set(x, y, z);
-      this._dummy.lookAt(cameraPos);
+      if (useMultiMist) {
+        this._dummy.rotation.set(0, 0, 0);
+      } else {
+        this._dummy.lookAt(cameraPos);
+      }
       this._dummy.scale.setScalar(scale);
       this._dummy.updateMatrix();
       this.splashSprites.setMatrixAt(i, this._dummy.matrix);

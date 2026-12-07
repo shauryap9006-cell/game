@@ -122,6 +122,204 @@ void main() {
 }
 `;
 
+export const WATERFALL_VERTEX_SHADER = /* glsl */ `
+uniform float uTime;
+uniform float uScrollSpeed;
+
+varying vec2 vUv;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying float vViewZ;
+
+void main() {
+  vUv = uv;
+  float fallT = clamp(1.0 - uv.y, 0.0, 1.0);
+  vec3 pos = position;
+  float bulge = sin(uv.y * 12.0 + uTime * uScrollSpeed * 4.5 + uv.x * 6.0) * 0.09 * smoothstep(0.05, 0.85, fallT);
+  pos += normal * bulge;
+
+  vec4 wp = modelMatrix * vec4(pos, 1.0);
+  vec4 mv = viewMatrix * wp;
+  vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * normal);
+  vViewZ = -mv.z;
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+export const WATERFALL_FRAGMENT_SHADER = /* glsl */ `
+#include <packing>
+uniform sampler2D uImpastoMap;
+uniform sampler2D tWaterfallStreaks;
+uniform sampler2D tOpaqueDepth;
+uniform vec2 uScreenSize;
+uniform float uCameraNear;
+uniform float uCameraFar;
+uniform float uHasOpaqueCopy;
+uniform float uUseStreaksMap;
+uniform float uTime;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uSkyColor;
+uniform vec3 uFogColor;
+uniform vec3 uSunGlowColor;
+uniform float uFogDensity;
+uniform float uNightFactor;
+uniform float uTintBoost;
+uniform float uScrollSpeed;
+uniform float uAlphaScale;
+uniform float uLayerIndex;
+
+varying vec2 vUv;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying float vViewZ;
+
+${PAINTERLY_COMMON_GLSL}
+
+void main() {
+  // Normalized vertical drop coordinate [0 = lip crest .. 1 = plunge pool]
+  float fallT = clamp(1.0 - vUv.y, 0.0, 1.0);
+  // Gravity acceleration integral: falling water stretches faster with sqrt(2gh)
+  float accelCoord = fallT * (0.48 + 0.92 * sqrt(0.06 + fallT));
+  float tClock = uTime * uScrollSpeed;
+
+  vec2 uvMain = vec2(vUv.x * (1.85 + uLayerIndex * 0.45), accelCoord * 1.65 - tClock * 1.12);
+  vec2 uvFine = vec2(vUv.x * (3.1 + uLayerIndex * 0.65) + 0.27, accelCoord * 2.55 - tClock * 1.48);
+
+  vec4 stA = uUseStreaksMap > 0.5
+    ? texture2D(tWaterfallStreaks, uvMain)
+    : vec4(texture2D(uImpastoMap, uvMain).rgb, 0.72);
+  vec4 stB = uUseStreaksMap > 0.5
+    ? texture2D(tWaterfallStreaks, uvFine)
+    : vec4(texture2D(uImpastoMap, uvFine).rgb, 0.65);
+
+  float filaments = clamp(stA.r * 0.62 + stB.r * 0.52, 0.0, 1.0);
+  float churn = clamp(stA.g * 0.55 + stB.g * 0.45, 0.0, 1.0);
+  float fineSpray = stB.b;
+
+  // Lip rollover glow + free-fall filament breakup + churning plunge aeration
+  float lipFold = smoothstep(0.18, 0.0, fallT);
+  float plungeBoil = smoothstep(0.68, 0.99, fallT);
+  float breakup = mix(filaments, max(filaments, churn), fallT * 0.55);
+
+  vec3 viewDir = normalize(cameraPosition - vWorldPos);
+  vec3 N = normalize(gl_FrontFacing ? vWorldNormal : -vWorldNormal);
+  float NdotL = max(dot(N, uSunDir), 0.0);
+  float backScatter = pow(max(dot(-viewDir, uSunDir), 0.0), 3.0) * 0.28;
+
+  vec3 coreBody = mix(vec3(0.07, 0.34, 0.46), vec3(0.03, 0.13, 0.24), uNightFactor);
+  vec3 aerateCol = mix(
+    vec3(0.84, 0.93, 0.96) * (uSkyColor * 0.36 + uSunColor * (0.48 + 0.22 * NdotL) + vec3(0.18 + backScatter)),
+    vec3(0.42, 0.58, 0.76),
+    uNightFactor * 0.70
+  );
+
+  float foamAmt = clamp(breakup * (0.58 + uLayerIndex * 0.14) + lipFold * 0.45 + plungeBoil * 0.72, 0.0, 0.95);
+  vec3 col = mix(coreBody, aerateCol, foamAmt) * uTintBoost;
+
+  // Ragged droplet feathering at cascade edges + smooth bottom plunge sink (eliminates razor quad line)
+  float edgeNoise = (churn - 0.5) * 0.18 + (fineSpray - 0.5) * 0.12;
+  float horizMask = smoothstep(0.0, 0.17, vUv.x + edgeNoise) * smoothstep(1.0, 0.83, vUv.x - edgeNoise);
+  float vertSoft = smoothstep(1.0, 0.92, vUv.y + (churn - 0.5) * 0.04) * smoothstep(0.0, 0.10, vUv.y + (filaments - 0.5) * 0.06);
+
+  float depthFade = 1.0;
+  if (uHasOpaqueCopy > 0.5) {
+    vec2 sUv = clamp(gl_FragCoord.xy / max(uScreenSize, vec2(1.0)), vec2(0.001), vec2(0.999));
+    float rawZ = texture2D(tOpaqueDepth, sUv).x;
+    float sceneZ = rawZ >= 0.9999 ? uCameraFar : -perspectiveDepthToViewZ(rawZ, uCameraNear, uCameraFar);
+    depthFade = clamp((sceneZ - vViewZ) * 1.45, 0.0, 1.0);
+  }
+
+  float sheetDensity = mix(0.62, 0.92, foamAmt) * (1.0 - uLayerIndex * 0.16);
+  float alpha = clamp(sheetDensity * horizMask * vertSoft * depthFade * uAlphaScale, 0.0, 0.94);
+  if (alpha < 0.015) discard;
+
+  vec3 fogged = applyPaintedFog(col, vWorldPos, uFogColor, uSunDir, uSunGlowColor, uFogDensity, uTime);
+  gl_FragColor = vec4(fogged, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+export const WATERFALL_MIST_VERTEX_SHADER = /* glsl */ `
+attribute vec4 aMistParam; // x=tileIndex(0..15), y=lifePhase(0..1), z=alphaMul, w=rollAngle
+
+uniform float uTime;
+uniform vec3 uPlungeCenter;
+
+varying vec2 vAtlasUv;
+varying float vLifeAlpha;
+varying float vViewZ;
+varying vec3 vWorldPos;
+
+void main() {
+  float life = fract(aMistParam.y + uTime * (0.26 + mod(aMistParam.x, 4.0) * 0.04));
+  float fade = sin(life * 3.14159265);
+  vLifeAlpha = clamp(fade * aMistParam.z, 0.0, 1.0);
+
+  vec4 mvCenter = viewMatrix * modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+  // Subtle sprite billboard expansion in view XY using instanceMatrix scale
+  float sx = length(vec3(instanceMatrix[0].xyz));
+  float sy = length(vec3(instanceMatrix[1].xyz));
+  float c = cos(aMistParam.w + life * 0.55);
+  float s = sin(aMistParam.w + life * 0.55);
+  vec2 rotated = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
+  mvCenter.xy += rotated * vec2(sx, sy);
+
+  vViewZ = -mvCenter.z;
+  vWorldPos = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+
+  float tile = mod(floor(aMistParam.x + life * 2.0), 16.0);
+  float col = mod(tile, 4.0);
+  float row = floor(tile / 4.0);
+  vAtlasUv = (vec2(col, row) + uv) * 0.25;
+
+  gl_Position = projectionMatrix * mvCenter;
+}
+`;
+
+export const WATERFALL_MIST_FRAGMENT_SHADER = /* glsl */ `
+#include <packing>
+uniform sampler2D tMistAtlas;
+uniform sampler2D tOpaqueDepth;
+uniform vec2 uScreenSize;
+uniform float uCameraNear;
+uniform float uCameraFar;
+uniform float uHasOpaqueCopy;
+uniform vec3 uSunColor;
+uniform vec3 uSkyColor;
+uniform vec3 uFogColor;
+uniform float uNightFactor;
+
+varying vec2 vAtlasUv;
+varying float vLifeAlpha;
+varying float vViewZ;
+varying vec3 vWorldPos;
+
+void main() {
+  vec4 mist = texture2D(tMistAtlas, vAtlasUv);
+  float softDepth = 1.0;
+  if (uHasOpaqueCopy > 0.5) {
+    vec2 sUv = clamp(gl_FragCoord.xy / max(uScreenSize, vec2(1.0)), vec2(0.001), vec2(0.999));
+    float rawZ = texture2D(tOpaqueDepth, sUv).x;
+    float sceneZ = rawZ >= 0.9999 ? uCameraFar : -perspectiveDepthToViewZ(rawZ, uCameraNear, uCameraFar);
+    softDepth = clamp((sceneZ - vViewZ) * 0.95, 0.0, 1.0);
+  }
+
+  float alpha = mist.a * vLifeAlpha * softDepth * 0.42;
+  if (alpha < 0.008) discard;
+
+  vec3 dayTint = mix(uSkyColor * 0.65 + uSunColor * 0.35, vec3(0.86, 0.94, 0.98), 0.58);
+  vec3 nightTint = vec3(0.32, 0.45, 0.64);
+  vec3 col = mix(dayTint, nightTint, uNightFactor * 0.72) * mist.rgb;
+  col = min(col, vec3(0.84));
+  gl_FragColor = vec4(col, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
 export const WATER_FRAGMENT_SHADER = /* glsl */ `
 #include <packing>
 uniform sampler2D uImpastoMap;
