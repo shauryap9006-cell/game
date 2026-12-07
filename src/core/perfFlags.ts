@@ -21,6 +21,7 @@ export interface PerfFlags {
   feat_water_reflections_foam_wakes: boolean;
   feat_water_wetness_underwater: boolean;
   feat_waterfall_multilayer_mist: boolean;
+  feat_water_positional_audio: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -38,6 +39,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   feat_water_reflections_foam_wakes: true,
   feat_water_wetness_underwater: true,
   feat_waterfall_multilayer_mist: true,
+  feat_water_positional_audio: true,
 };
 
 function resolveFlags(): PerfFlags {

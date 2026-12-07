@@ -32,7 +32,7 @@ import { WindSystem } from '../core/wind';
 import { HeroController } from '../physics/controller';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { BrushTextureSet, createBrushTextureSet } from '../textures/brushAtlas';
-import { WORLD_LANDMARKS, sampleTerrain } from '../utils/noise';
+import { LAKE_CENTER_X, LAKE_CENTER_Z, WATER_LEVEL, WORLD_LANDMARKS, getStreamCenterX, sampleTerrain } from '../utils/noise';
 import { BLUEPRINT_CATALOG, BLUEPRINT_ORDER } from '../world/buildingCatalog';
 import { isNightSpawnWindow } from '../world/monsters';
 import { SkyAndLighting } from '../world/sky';
@@ -913,6 +913,23 @@ export class GameEngine {
           inp.sprint
         );
         this.world.syncSkyAndHero(this.settings.timeOfDay, this.scene, this.shared, this.cameraRig.camera.position, this._heroPos);
+        if (PERF_FLAGS.feat_water_positional_audio) {
+          this.cameraRig.camera.getWorldDirection(this._camDir);
+          const camPos = this.cameraRig.camera.position;
+          const isSub =
+            camPos.y < WATER_LEVEL - 0.015 &&
+            ((Math.abs(camPos.x - getStreamCenterX(camPos.z)) < 26 && camPos.z > -36 && camPos.z < 320) ||
+              Math.hypot(camPos.x - LAKE_CENTER_X, camPos.z - LAKE_CENTER_Z) < 67);
+          this.sound.update(dt, this.wind.currentStrength, this.shared.uNightFactor.value, camPos.x, camPos.z, {
+            camPos,
+            camForward: this._camDir,
+            camUp: this.cameraRig.camera.up,
+            isSubmerged: isSub,
+            inWater: false,
+            heroSpeed: 0,
+            quality: this.settings.quality,
+          });
+        }
       }
     }
 
@@ -1322,7 +1339,26 @@ export class GameEngine {
       this.pushHudSnapshot();
     }
 
-    this.sound.update(dt, this.wind.currentStrength, this.shared.uNightFactor.value, st.x, st.z);
+    if (PERF_FLAGS.feat_water_positional_audio) {
+      this.cameraRig.camera.getWorldDirection(this._camDir);
+      const camPos = this.cameraRig.camera.position;
+      const isSub =
+        camPos.y < WATER_LEVEL - 0.015 &&
+        ((Math.abs(camPos.x - getStreamCenterX(camPos.z)) < 26 && camPos.z > -36 && camPos.z < 320) ||
+          Math.hypot(camPos.x - LAKE_CENTER_X, camPos.z - LAKE_CENTER_Z) < 67);
+      const inWater = st.isSwimming || st.surface === 'water';
+      this.sound.update(dt, this.wind.currentStrength, this.shared.uNightFactor.value, st.x, st.z, {
+        camPos,
+        camForward: this._camDir,
+        camUp: this.cameraRig.camera.up,
+        isSubmerged: isSub,
+        inWater,
+        heroSpeed: horizSpeed,
+        quality: this.settings.quality,
+      });
+    } else {
+      this.sound.update(dt, this.wind.currentStrength, this.shared.uNightFactor.value, st.x, st.z);
+    }
 
     this.hudThrottleTimer += dt;
     if (this.hudThrottleTimer >= 0.1) {

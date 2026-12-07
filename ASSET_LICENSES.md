@@ -35,7 +35,7 @@ All external and project-generated models, textures, audio assets, and animation
 
 | Asset | Source / Method | License |
 |---|---|---|
-| *(Added per commit as sound assets/buffers are introduced)* | — | — |
+| *Fixed procedural synth (this repo)* | Canyon reverb IR, waterfall roar/shimmer, river spline babble, underwater 380Hz filter & wade/drip cues | CC0 1.0 Universal / Project-Original (`src/audio/soundscape.ts`) |
 
 ---
 
