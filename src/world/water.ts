@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { PERF_FLAGS } from '../core/perfFlags';
 import { WATER_RENDER_LAYER, WaterSharedTargets } from '../core/postprocess';
-import { QualityPreset } from '../core/types';
+import { QualityPreset, SmartSeatAnchor } from '../core/types';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { createPainterlySurfaceMaterial } from '../shaders/surface.glsl';
 import {
@@ -59,6 +59,7 @@ interface KoiMeta {
  */
 export class PaintedWaterSystem {
   public readonly group = new THREE.Group();
+  public readonly smartSeats: SmartSeatAnchor[] = [];
   private readonly bag = new DisposableBag();
   private readonly splashSprites: THREE.InstancedMesh;
   private readonly splashMeta: Array<{ baseAngle: number; phase: number; radius: number; speed: number }> = [];
@@ -1004,6 +1005,18 @@ export class PaintedWaterSystem {
       }
     }
     this.group.add(dockGroup);
+    if (PERF_FLAGS.feat_anim_smart_sitting) {
+      this.smartSeats.push({
+        id: 'mirror_lake_pier',
+        label: 'Mirror Lake Pier Edge',
+        x: PIER_X_END - 0.55,
+        y: WATER_LEVEL + 0.48,
+        z: PIER_Z,
+        seatHeightY: WATER_LEVEL + 0.48,
+        facingYaw: -Math.PI * 0.5,
+        kind: 'pier',
+      });
+    }
 
     // Sculpted wooden skiff rowboat with curved hull ribs, gunwales, benches & resting oars
     const boat = new THREE.Group();

@@ -200,14 +200,16 @@ export class HeroCharacter {
 
     if (!this.activeGltfHero) return false;
 
-    this.gltfHeroGroup.scale.set(squashXZ, this.squashY * (anim.isCrouching ? 0.86 : 1.0), squashXZ);
+    const isSitting = PERF_FLAGS.feat_anim_smart_sitting && anim.sitPhase !== undefined && anim.sitPhase !== 'none';
+    const crouchScale = anim.isCrouching && !isSitting ? 0.86 : 1.0;
+    this.gltfHeroGroup.scale.set(squashXZ, this.squashY * crouchScale, squashXZ);
     this.gltfHeroGroup.rotation.x = damp(
       this.gltfHeroGroup.rotation.x,
-      anim.isGliding ? -0.18 : anim.slopePitch * 0.28,
+      isSitting ? 0 : anim.isGliding ? -0.18 : anim.slopePitch * 0.28,
       10,
       dt
     );
-    this.gltfHeroGroup.rotation.z = damp(this.gltfHeroGroup.rotation.z, anim.slopeRoll * 0.24, 10, dt);
+    this.gltfHeroGroup.rotation.z = damp(this.gltfHeroGroup.rotation.z, isSitting ? 0 : anim.slopeRoll * 0.24, 10, dt);
 
     stepGltfHero(this.activeGltfHero, dt, anim, pos, yaw);
 

@@ -27,12 +27,15 @@ import {
   LoadingProgress,
   QualityPreset,
   ResourceKey,
+  SitPhase,
+  SmartSeatAnchor,
 } from '../core/types';
 import { WindSystem } from '../core/wind';
 import { HeroController } from '../physics/controller';
 import { SharedPainterlyUniforms } from '../shaders/painterlyChunks';
 import { BrushTextureSet, createBrushTextureSet } from '../textures/brushAtlas';
-import { LAKE_CENTER_X, LAKE_CENTER_Z, WATER_LEVEL, WORLD_LANDMARKS, getStreamCenterX, sampleTerrain } from '../utils/noise';
+import { LAKE_CENTER_X, LAKE_CENTER_Z, WATER_LEVEL, WORLD_LANDMARKS, getStreamCenterX, getWalkableHeight, sampleTerrain } from '../utils/noise';
+import { clamp, wrapAngle } from '../utils/random';
 import { BLUEPRINT_CATALOG, BLUEPRINT_ORDER } from '../world/buildingCatalog';
 import { isNightSpawnWindow } from '../world/monsters';
 import { SkyAndLighting } from '../world/sky';
@@ -104,6 +107,29 @@ export class GameEngine {
   } | null = null;
   private dodgeCooldown = 0;
   private dodgeIframes = 0;
+  private sitState: {
+    phase: SitPhase;
+    seat: SmartSeatAnchor | null;
+    kind: 'ground' | 'bench' | 'log' | 'pier' | 'step';
+    timer: number;
+    duration: number;
+    startX: number;
+    startY: number;
+    startZ: number;
+    startYaw: number;
+    seatTopY: number;
+  } = {
+    phase: 'none',
+    seat: null,
+    kind: 'ground',
+    timer: 0,
+    duration: 0.45,
+    startX: 0,
+    startY: 0,
+    startZ: 0,
+    startYaw: 0,
+    seatTopY: 0,
+  };
 
   private frameId = 0;
   private disposed = false;
@@ -544,6 +570,8 @@ export class GameEngine {
 
   public resetHeroPosition(): void {
     this.controller.resetToSpawn(0, 26);
+    this.sitState.phase = 'none';
+    this.sitState.seat = null;
     this._heroPos.set(this.controller.state.x, this.controller.state.y, this.controller.state.z);
     this.shared.uHeroPos.value.copy(this._heroPos);
     this.world.hero.update(
@@ -791,6 +819,8 @@ export class GameEngine {
     this.inventory.healFull();
     this.world.missions.resetActiveWavesOnDefeat();
     this.world.monsters.clearAllOnRespawn();
+    this.sitState.phase = 'none';
+    this.sitState.seat = null;
     const home = this.world.buildings.getLatestHomeSpawn();
     this.controller.resetToSpawn(home.x, home.z);
     this._heroPos.set(this.controller.state.x, this.controller.state.y, this.controller.state.z);
@@ -1029,9 +1059,82 @@ export class GameEngine {
       this.rotateGhost();
     }
 
-    // Dodge roll i-frames
+    // Dodge roll i-frames vs stationary smart floor sit (`C`) and seated stand-up handling
+    const moveMag = Math.hypot(inp.moveX, inp.moveZ);
+    let interactConsumed = false;
+    let crouchConsumed = false;
+    let attackConsumed = false;
+
+    if (PERF_FLAGS.feat_anim_smart_sitting && this.sitState.phase !== 'none') {
+      const curPhase = this.sitState.phase;
+      if (curPhase === 'approach' || curPhase === 'align') {
+        if (moveMag > 0.35 || inp.jumpJustPressed || inp.attackJustPressed || inp.interactJustPressed) {
+          this.sitState.phase = 'none';
+          this.sitState.seat = null;
+          interactConsumed = inp.interactJustPressed;
+          this.pushHudSnapshot();
+        }
+      } else if (curPhase === 'sitDown' || curPhase === 'sitIdle') {
+        if (moveMag > 0.25 || inp.jumpJustPressed || inp.interactJustPressed || inp.crouchJustPressed) {
+          this.sitState.phase = 'standUp';
+          this.sitState.timer = 0;
+          this.sitState.duration = this.sitState.seat ? 0.40 : 0.36;
+          this.sitState.startX = stNow.x;
+          this.sitState.startY = stNow.y;
+          this.sitState.startZ = stNow.z;
+          this.sitState.startYaw = stNow.yaw;
+          interactConsumed = inp.interactJustPressed;
+          crouchConsumed = inp.crouchJustPressed;
+          attackConsumed = true;
+          this.pushHudSnapshot();
+        }
+        // Keep clicks while seated free for camera orbit without breaking out of sit
+        attackConsumed = true;
+      } else if (curPhase === 'standUp') {
+        interactConsumed = inp.interactJustPressed;
+        crouchConsumed = inp.crouchJustPressed;
+        attackConsumed = inp.attackJustPressed;
+      }
+    }
+
+    if (
+      PERF_FLAGS.feat_anim_smart_sitting &&
+      this.sitState.phase === 'none' &&
+      !crouchConsumed &&
+      inp.crouchJustPressed &&
+      stNow.grounded &&
+      !stNow.isSwimming &&
+      moveMag <= 0.15
+    ) {
+      crouchConsumed = true;
+      this.pendingSwing = null;
+      stNow.vx = 0;
+      stNow.vz = 0;
+      stNow.isCrouching = false;
+      this.sitState = {
+        phase: 'sitDown',
+        seat: null,
+        kind: 'ground',
+        timer: 0,
+        duration: 0.44,
+        startX: stNow.x,
+        startY: stNow.y,
+        startZ: stNow.z,
+        startYaw: stNow.yaw,
+        seatTopY: stNow.y,
+      };
+      this.pushHudSnapshot();
+    }
+
     let allowDodge = false;
-    if (inp.crouchJustPressed && this.dodgeCooldown <= 0 && stNow.grounded && Math.hypot(inp.moveX, inp.moveZ) > 0.15) {
+    if (
+      !crouchConsumed &&
+      this.sitState.phase === 'none' &&
+      inp.crouchJustPressed &&
+      this.dodgeCooldown <= 0 &&
+      stNow.grounded &&
+      moveMag > 0.15
+    ) {
       if (this.inventory.spendStamina(22)) {
         allowDodge = true;
         this.dodgeCooldown = 0.55;
@@ -1050,7 +1153,7 @@ export class GameEngine {
     );
 
     // Primary swing / harvest / build action (Left-Click / F)
-    if (inp.attackJustPressed && this.attackCooldown <= 0) {
+    if (!attackConsumed && this.sitState.phase === 'none' && inp.attackJustPressed && this.attackCooldown <= 0) {
       if (this.activeSlot === 4) {
         const res = this.world.buildings.placeActiveGhost(
           this.activeBlueprint,
@@ -1138,9 +1241,9 @@ export class GameEngine {
       }
     }
 
-    // Unified E Interact: Upgrade Building -> Monument Mission -> Chest/Smithy Station -> Tree Leaf Shake
+    // Unified E Interact: Upgrade Building -> Monument Mission -> Chest/Smithy Station -> Smart Seat -> Tree Leaf Shake
     const nearestTree = this.world.findNearestShakeableTree(this._heroPos.x, this._heroPos.z);
-    if (inp.interactJustPressed) {
+    if (!interactConsumed && this.sitState.phase === 'none' && inp.interactJustPressed) {
       if (this.world.buildings.findNearestUpgradeable(this._heroPos.x, this._heroPos.z)) {
         const res = this.world.buildings.upgradeNearestPlot(this._heroPos.x, this._heroPos.z, this.inventory);
         if (res.ok) {
@@ -1168,8 +1271,26 @@ export class GameEngine {
           this.pushHudSnapshot();
         } else {
           const stType = this.world.buildings.getNearestStation(this._heroPos.x, this._heroPos.z);
+          const nearSeat = this.world.findNearestSmartSeat(this._heroPos.x, this._heroPos.z);
           if (stType === 'chest' || stType === 'smithy') {
             this.toggleInventoryModal(true);
+          } else if (nearSeat && stNow.grounded && !stNow.isSwimming) {
+            const dSeat = Math.hypot(nearSeat.x - stNow.x, nearSeat.z - stNow.z);
+            this.pendingSwing = null;
+            stNow.isCrouching = false;
+            this.sitState = {
+              phase: dSeat > 0.16 ? 'approach' : 'align',
+              seat: nearSeat,
+              kind: nearSeat.kind,
+              timer: 0,
+              duration: dSeat > 0.16 ? clamp(dSeat / 3.2, 0.22, 0.75) : 0.16,
+              startX: stNow.x,
+              startY: stNow.y,
+              startZ: stNow.z,
+              startYaw: stNow.yaw,
+              seatTopY: nearSeat.seatHeightY,
+            };
+            this.pushHudSnapshot();
           } else if (nearestTree && nearestTree.shakeCooldown <= 0) {
             this.world.triggerTreeShake(this.shared, nearestTree);
             this.sound.playTreeShake();
@@ -1187,44 +1308,140 @@ export class GameEngine {
       this.sound.playTreeShake();
     }
 
-    this.accumulator = Math.min(this.accumulator + dt, FIXED_DT * 4);
     let jumpedThisFrame = false;
     let landedThisFrame = false;
-    let jumpEdge = inp.jumpJustPressed;
-    let crouchEdge = allowDodge;
+    let sitHorizSpeed = -1;
 
-    while (this.accumulator >= FIXED_DT) {
-      this.accumulator -= FIXED_DT;
-      const st = this.controller.step(
-        FIXED_DT,
-        {
-          moveX: inp.moveX,
-          moveZ: inp.moveZ,
-          cameraYaw: this.cameraRig.yaw,
-          sprint: inp.sprint,
-          jumpHeld: inp.jumpHeld,
-          jumpJustPressed: jumpEdge,
-          crouchHeld: inp.crouchHeld,
-          crouchJustPressed: crouchEdge,
-        },
-        this.world.obstacles,
-        undefined,
-        undefined,
-        this.world.obstacleGrid
-      );
-      jumpEdge = false;
-      crouchEdge = false;
+    if (PERF_FLAGS.feat_anim_smart_sitting && this.sitState.phase !== 'none') {
+      this.accumulator = 0;
+      const ss = this.sitState;
+      ss.timer += dt;
+      const t = ss.duration > 0.001 ? clamp(ss.timer / ss.duration, 0, 1) : 1;
+      const smooth = t * t * (3 - 2 * t);
+      stNow.vx = 0;
+      stNow.vy = 0;
+      stNow.vz = 0;
+      stNow.grounded = true;
+      stNow.isSprinting = false;
+      stNow.isGliding = false;
+      stNow.isCrouching = false;
 
-      if (st.justJumped) jumpedThisFrame = true;
-      if (st.justLanded) landedThisFrame = true;
+      const frontBias = (s: SmartSeatAnchor) => (s.kind === 'bench' || s.kind === 'log' ? 0.14 : s.kind === 'pier' ? 0.10 : 0.06);
+      const seatTargetX = (s: SmartSeatAnchor) => s.x - Math.sin(s.facingYaw) * frontBias(s);
+      const seatTargetZ = (s: SmartSeatAnchor) => s.z - Math.cos(s.facingYaw) * frontBias(s);
 
-      this._heroPos.set(st.x, st.y, st.z);
-      this._heroVel.set(st.vx, st.vy, st.vz);
-      this.world.physics.step(FIXED_DT, st.x, st.y, st.z, st.vx, st.vz);
+      if (ss.phase === 'approach' && ss.seat) {
+        const tx = seatTargetX(ss.seat);
+        const tz = seatTargetZ(ss.seat);
+        const dx = tx - ss.startX;
+        const dz = tz - ss.startZ;
+        stNow.x = ss.startX + dx * smooth;
+        stNow.z = ss.startZ + dz * smooth;
+        stNow.y = ss.startY + (ss.seat.y - ss.startY) * smooth;
+        const appYaw = Math.atan2(-dx, -dz);
+        stNow.yaw = ss.startYaw + wrapAngle(appYaw - ss.startYaw) * Math.min(1, t * 2.2);
+        sitHorizSpeed = Math.hypot(dx, dz) / Math.max(0.1, ss.duration);
+        if (t >= 1) {
+          ss.phase = 'align';
+          ss.timer = 0;
+          ss.duration = 0.16;
+          ss.startYaw = stNow.yaw;
+          sitHorizSpeed = 0.25;
+        }
+      } else if (ss.phase === 'align' && ss.seat) {
+        stNow.x = seatTargetX(ss.seat);
+        stNow.y = ss.seat.y;
+        stNow.z = seatTargetZ(ss.seat);
+        stNow.yaw = ss.startYaw + wrapAngle(ss.seat.facingYaw - ss.startYaw) * smooth;
+        sitHorizSpeed = 0.24 * (1 - t);
+        if (t >= 1) {
+          ss.phase = 'sitDown';
+          ss.timer = 0;
+          ss.duration = 0.48;
+          stNow.yaw = ss.seat.facingYaw;
+          sitHorizSpeed = 0;
+        }
+      } else if (ss.phase === 'sitDown') {
+        if (ss.seat) {
+          stNow.x = seatTargetX(ss.seat);
+          stNow.y = ss.seat.y;
+          stNow.z = seatTargetZ(ss.seat);
+          stNow.yaw = ss.seat.facingYaw;
+        }
+        sitHorizSpeed = 0;
+        if (t >= 1) {
+          ss.phase = 'sitIdle';
+          ss.timer = 0;
+          this.pushHudSnapshot();
+        }
+      } else if (ss.phase === 'sitIdle') {
+        if (ss.seat) {
+          stNow.x = seatTargetX(ss.seat);
+          stNow.y = ss.seat.y;
+          stNow.z = seatTargetZ(ss.seat);
+          stNow.yaw = ss.seat.facingYaw;
+        }
+        sitHorizSpeed = 0;
+      } else if (ss.phase === 'standUp') {
+        if (ss.seat) {
+          const fwdX = -Math.sin(ss.seat.facingYaw);
+          const fwdZ = -Math.cos(ss.seat.facingYaw);
+          const exitStep = ss.seat.kind === 'pier' ? -0.50 : ss.seat.kind === 'bench' || ss.seat.kind === 'log' ? 0.85 : 0.35;
+          const endX = ss.seat.x + fwdX * exitStep;
+          const endZ = ss.seat.z + fwdZ * exitStep;
+          const endY = ss.seat.kind === 'pier' ? ss.seat.y : getWalkableHeight(endX, endZ);
+          stNow.x = ss.startX + (endX - ss.startX) * smooth;
+          stNow.z = ss.startZ + (endZ - ss.startZ) * smooth;
+          stNow.y = ss.startY + (endY - ss.startY) * smooth;
+        }
+        sitHorizSpeed = 0;
+        if (t >= 1) {
+          ss.phase = 'none';
+          ss.seat = null;
+          this.pushHudSnapshot();
+        }
+      }
+      this._heroPos.set(stNow.x, stNow.y, stNow.z);
+      this._heroVel.set(0, 0, 0);
+      this.world.physics.step(dt, stNow.x, stNow.y, stNow.z, 0, 0);
+    } else {
+      this.accumulator = Math.min(this.accumulator + dt, FIXED_DT * 4);
+      let jumpEdge = inp.jumpJustPressed;
+      let crouchEdge = allowDodge;
+
+      while (this.accumulator >= FIXED_DT) {
+        this.accumulator -= FIXED_DT;
+        const st = this.controller.step(
+          FIXED_DT,
+          {
+            moveX: inp.moveX,
+            moveZ: inp.moveZ,
+            cameraYaw: this.cameraRig.yaw,
+            sprint: inp.sprint,
+            jumpHeld: inp.jumpHeld,
+            jumpJustPressed: jumpEdge,
+            crouchHeld: inp.crouchHeld,
+            crouchJustPressed: crouchEdge,
+          },
+          this.world.obstacles,
+          undefined,
+          undefined,
+          this.world.obstacleGrid
+        );
+        jumpEdge = false;
+        crouchEdge = false;
+
+        if (st.justJumped) jumpedThisFrame = true;
+        if (st.justLanded) landedThisFrame = true;
+
+        this._heroPos.set(st.x, st.y, st.z);
+        this._heroVel.set(st.vx, st.vy, st.vz);
+        this.world.physics.step(FIXED_DT, st.x, st.y, st.z, st.vx, st.vz);
+      }
     }
 
     const st = this.controller.state;
-    const horizSpeed = Math.hypot(st.vx, st.vz);
+    const horizSpeed = sitHorizSpeed >= 0 ? sitHorizSpeed : Math.hypot(st.vx, st.vz);
     this._heroPos.set(st.x, st.y, st.z);
     this._heroVel.set(st.vx, st.vy, st.vz);
     document.body.dataset.heroX = st.x.toFixed(1);
@@ -1276,6 +1493,10 @@ export class GameEngine {
       inventory: this.inventory,
       onHeroHit: (rawDmg) => {
         if (this.dodgeIframes > 0) return;
+        if (this.sitState.phase !== 'none') {
+          this.sitState.phase = 'none';
+          this.sitState.seat = null;
+        }
         const dmgRes = this.inventory.takeDamage(rawDmg);
         this.sound.playPlayerHurt();
         this.world.hero.triggerAction('hit', 0.34);
@@ -1316,6 +1537,9 @@ export class GameEngine {
         isCrouching: st.isCrouching,
         isSwimming: st.isSwimming,
         hitStop: this.hitStopTimer > 0,
+        sitPhase: this.sitState.phase,
+        sitKind: this.sitState.kind,
+        seatTopY: this.sitState.seatTopY,
         rollTimer: st.rollTimer,
         slopePitch: st.slopePitch,
         slopeRoll: st.slopeRoll,
@@ -1432,7 +1656,12 @@ export class GameEngine {
       isGliding: st.isGliding,
       isCrouching: st.isCrouching,
       inUpdraft: st.inUpdraft,
-      nearbyPrompt: this.world.getNearbyPrompt(st.x, st.z),
+      nearbyPrompt:
+        this.sitState.phase === 'sitIdle'
+          ? 'Move / Space / E to Stand Up'
+          : this.sitState.phase !== 'none'
+            ? null
+            : this.world.getNearbyPrompt(st.x, st.z),
       pointerLocked: this.input.pointerLocked,
       heroX: st.x,
       heroZ: st.z,

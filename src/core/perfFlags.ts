@@ -24,6 +24,7 @@ export interface PerfFlags {
   feat_water_positional_audio: boolean;
   feat_anim_locomotion_ik: boolean;
   feat_anim_chopping_contact: boolean;
+  feat_anim_smart_sitting: boolean;
 }
 
 const DEFAULT_FLAGS: PerfFlags = {
@@ -44,6 +45,7 @@ const DEFAULT_FLAGS: PerfFlags = {
   feat_water_positional_audio: true,
   feat_anim_locomotion_ik: true,
   feat_anim_chopping_contact: true,
+  feat_anim_smart_sitting: true,
 };
 
 function resolveFlags(): PerfFlags {

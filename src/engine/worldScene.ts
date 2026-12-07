@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { HeroAnimState, HeroCharacter, createIdleAnimState } from '../characters/hero';
 import { SurvivalInventory } from '../core/inventory';
 import { PERF_FLAGS } from '../core/perfFlags';
-import { GameSettings, HeroId, LoadingProgress, QualityPreset, TreeCollider } from '../core/types';
+import { GameSettings, HeroId, LoadingProgress, QualityPreset, SmartSeatAnchor, TreeCollider } from '../core/types';
 import { WindSystem } from '../core/wind';
 import { CylinderObstacle } from '../physics/controller';
 import { ForestPhysicsWorld } from '../physics/world';
@@ -82,6 +82,7 @@ export class WorldScene {
 
   public allTrees: TreeCollider[] = [];
   public obstacles: CylinderObstacle[] = [];
+  public smartSeats: SmartSeatAnchor[] = [];
   public readonly treeGrid = new SpatialHash2D<TreeCollider>(32);
   public readonly obstacleGrid = new SpatialHash2D<CylinderObstacle>(32);
   public readonly discoveredLandmarks = new Set<string>(['elder_tree']);
@@ -126,6 +127,9 @@ export class WorldScene {
     if (isDisposed()) return false;
 
     this.allTrees = [...this.trees.colliders, this.landmarks.elderTreeCollider];
+    this.smartSeats = PERF_FLAGS.feat_anim_smart_sitting
+      ? [...this.landmarks.smartSeats, ...this.water.smartSeats]
+      : [];
     this.obstacles = [
       ...this.allTrees.map((t) => ({ x: t.x, z: t.z, radius: t.radius })),
       ...this.landmarks.staticColliders.map((c) => ({ x: c.x, z: c.z, radius: c.radius })),
@@ -361,12 +365,32 @@ export class WorldScene {
     return best;
   }
 
+  public findNearestSmartSeat(hx: number, hz: number, maxDist = 2.8): SmartSeatAnchor | null {
+    if (!PERF_FLAGS.feat_anim_smart_sitting) return null;
+    let best: SmartSeatAnchor | null = null;
+    let bestD = maxDist * maxDist;
+    for (let i = 0; i < this.smartSeats.length; i++) {
+      const s = this.smartSeats[i];
+      const dSq = (s.x - hx) * (s.x - hx) + (s.z - hz) * (s.z - hz);
+      if (dSq < bestD) {
+        bestD = dSq;
+        best = s;
+      }
+    }
+    return best;
+  }
+
   public getNearbyPrompt(hx: number, hz: number): string | null {
     const bldPrompt = this.buildings?.getPromptForHero(hx, hz);
     if (bldPrompt) return bldPrompt;
 
     const missPrompt = this.missions?.getPromptForHero(hx, hz);
     if (missPrompt) return missPrompt;
+
+    const seat = this.findNearestSmartSeat(hx, hz);
+    if (seat) {
+      return `Press E to Sit · ${seat.label}`;
+    }
 
     if (this.findNearestShakeableTree(hx, hz)) {
       return 'Left-Click / F Chop Tree · E Shake Leaves';
