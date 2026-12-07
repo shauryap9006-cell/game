@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PERF_FLAGS } from '../core/perfFlags';
 import { HeldItemVisualKind, HeroId } from '../core/types';
 import { clamp, damp } from '../utils/random';
 import {
@@ -208,7 +209,11 @@ export class HeroCharacter {
     );
     this.gltfHeroGroup.rotation.z = damp(this.gltfHeroGroup.rotation.z, anim.slopeRoll * 0.24, 10, dt);
 
-    stepGltfHero(this.activeGltfHero, dt, anim);
+    stepGltfHero(this.activeGltfHero, dt, anim, pos, yaw);
+
+    if (PERF_FLAGS.feat_anim_locomotion_ik) {
+      return this.activeGltfHero.locomotion.pendingFootstep;
+    }
 
     let footstep = false;
     if (anim.grounded && !anim.isSwimming && anim.speed > 0.25) {

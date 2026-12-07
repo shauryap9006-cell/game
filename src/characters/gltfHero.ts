@@ -3,6 +3,8 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { HeldItemVisualKind, HeroId } from '../core/types';
 import { PERF_FLAGS } from '../core/perfFlags';
 import { createConfiguredGltfLoader, loadSharedGltf } from '../utils/gltfLoader';
+import { getWalkableHeight } from '../utils/noise';
+import { clamp, damp, wrapAngle } from '../utils/random';
 
 export type HeroGltfAnimKey =
   | 'idle'
@@ -140,6 +142,42 @@ const TOOL_URLS: Record<HeldItemVisualKind, string> = {
   hammer: '/models/items/hammer.glb',
 };
 
+export interface HeroLegChain {
+  upper: THREE.Object3D;
+  lower: THREE.Object3D;
+  foot: THREE.Object3D;
+  isSiblingFoot: boolean;
+  restFootHeight: number;
+  restFootLocalPos: THREE.Vector3;
+  pinActive: boolean;
+  pinX: number;
+  pinZ: number;
+  wasStance: boolean;
+  lastStanceSlideM: number;
+}
+
+export interface HeroLocomotionRigState {
+  pelvisBone: THREE.Object3D | null;
+  spineBone: THREE.Object3D | null;
+  restPelvisLocalY: number;
+  leftLeg: HeroLegChain | null;
+  rightLeg: HeroLegChain | null;
+  isQuaternius: boolean;
+  gaitPhi: number;
+  prevSpeed: number;
+  prevYaw: number;
+  leanPitch: number;
+  bankRoll: number;
+  pelvisDrop: number;
+  lastAppliedPelvisDeltaLocal: number;
+  lastAppliedFootDeltaL: THREE.Vector3;
+  lastAppliedFootDeltaR: THREE.Vector3;
+  ikBlend: number;
+  pendingFootstep: boolean;
+  maxRecentSlideM: number;
+  breathAction: THREE.AnimationAction | null;
+}
+
 export interface LoadedGltfHero {
   id: HeroId;
   mount: THREE.Group;
@@ -153,6 +191,7 @@ export interface LoadedGltfHero {
   activeToolVisual: HeldItemVisualKind | null;
   groundMinY: number;
   meshes: THREE.Mesh[];
+  locomotion: HeroLocomotionRigState;
   setToolVisual: (kind: HeldItemVisualKind | null) => void;
   triggerAction: (key: HeroActionKey, duration?: number) => void;
   setFlash: (amount: number) => void;
@@ -275,6 +314,164 @@ function findHandSocket(root: THREE.Object3D): THREE.Object3D | null {
     if (found) return found;
   }
   return null;
+}
+
+function findFirstObject(root: THREE.Object3D, names: readonly string[]): THREE.Object3D | null {
+  for (const n of names) {
+    const obj = root.getObjectByName(n);
+    if (obj) return obj;
+  }
+  return null;
+}
+
+function buildLegChain(
+  root: THREE.Object3D,
+  upperNames: readonly string[],
+  lowerNames: readonly string[],
+  footNames: readonly string[]
+): HeroLegChain | null {
+  const upper = findFirstObject(root, upperNames);
+  const lower = findFirstObject(root, lowerNames);
+  const foot = findFirstObject(root, footNames);
+  if (!upper || !lower || !foot) return null;
+  const footWp = new THREE.Vector3();
+  const rootWp = new THREE.Vector3();
+  foot.getWorldPosition(footWp);
+  root.getWorldPosition(rootWp);
+  return {
+    upper,
+    lower,
+    foot,
+    isSiblingFoot: foot.parent !== lower,
+    restFootHeight: Math.max(0.02, footWp.y - rootWp.y),
+    restFootLocalPos: foot.position.clone(),
+    pinActive: false,
+    pinX: 0,
+    pinZ: 0,
+    wasStance: false,
+    lastStanceSlideM: 0,
+  };
+}
+
+function createAdditiveBreathClip(spineBoneName: string): THREE.AnimationClip {
+  const times = [0, 1.4, 2.8];
+  const q0 = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, 0));
+  const qIn = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.032, 0, 0));
+  const rotTrack = new THREE.QuaternionKeyframeTrack(
+    `${spineBoneName}.quaternion`,
+    times,
+    [q0.x, q0.y, q0.z, q0.w, qIn.x, qIn.y, qIn.z, qIn.w, q0.x, q0.y, q0.z, q0.w]
+  );
+  const clip = new THREE.AnimationClip('AdditiveBreath', 2.8, [rotTrack]);
+  return THREE.AnimationUtils.makeClipAdditive(clip);
+}
+
+const _ikTmpA = new THREE.Vector3();
+const _ikTmpB = new THREE.Vector3();
+const _ikTmpC = new THREE.Vector3();
+const _ikDirCur = new THREE.Vector3();
+const _ikDirDes = new THREE.Vector3();
+const _ikAxis = new THREE.Vector3();
+const _ikTargetW = new THREE.Vector3();
+const _ikKneeW = new THREE.Vector3();
+const _ikUpperW = new THREE.Vector3();
+const _ikLowerW = new THREE.Vector3();
+const _ikFootW = new THREE.Vector3();
+const _ikParentQ = new THREE.Quaternion();
+const _ikDeltaQ = new THREE.Quaternion();
+const _ikTargetDeltaQ = new THREE.Quaternion();
+const _ikEvalL = new THREE.Vector3();
+const _ikEvalR = new THREE.Vector3();
+const _ikFwdCopy = new THREE.Vector3();
+const _ikSibCurW = new THREE.Vector3();
+const _ikPelvisW = new THREE.Vector3();
+const _ikPelvisDesiredW = new THREE.Vector3();
+
+function solveTwoBoneLegIK(
+  leg: HeroLegChain,
+  targetWorld: THREE.Vector3,
+  poleFwdWorld: THREE.Vector3,
+  blend: number
+): void {
+  if (blend <= 0.005 || !leg.upper.parent || !leg.lower.parent) return;
+
+  leg.upper.updateMatrixWorld(true);
+  leg.upper.getWorldPosition(_ikUpperW);
+  leg.lower.getWorldPosition(_ikLowerW);
+  leg.foot.getWorldPosition(_ikFootW);
+
+  const l1 = _ikUpperW.distanceTo(_ikLowerW);
+  const l2 = leg.isSiblingFoot
+    ? Math.max(0.06, _ikLowerW.distanceTo(_ikFootW))
+    : Math.max(0.06, _ikLowerW.distanceTo(_ikFootW));
+  if (l1 < 0.02 || l2 < 0.02) return;
+
+  _ikTmpA.copy(targetWorld).sub(_ikUpperW);
+  const maxReach = (l1 + l2) * 0.992;
+  const minReach = Math.max(0.05, Math.abs(l1 - l2) + 0.025);
+  let dist = _ikTmpA.length();
+  if (dist < 1e-4) return;
+  const clampedDist = clamp(dist, minReach, maxReach);
+  _ikTmpA.multiplyScalar(clampedDist / dist);
+  dist = clampedDist;
+
+  // Law of cosines interior hip bend angle towards forward pole
+  const cosAngle = clamp((l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist), -1, 1);
+  const hipBend = Math.acos(cosAngle);
+
+  _ikDirDes.copy(_ikTmpA).divideScalar(dist); // unit hip->target
+  // Build forward-facing orthogonal bend vector inside the leg sagittal plane
+  _ikTmpB.copy(poleFwdWorld).addScaledVector(_ikDirDes, -poleFwdWorld.dot(_ikDirDes));
+  if (_ikTmpB.lengthSq() < 1e-4) {
+    _ikTmpB.set(0, 0, 1);
+  }
+  _ikTmpB.normalize();
+
+  // Compute desired world knee position
+  _ikKneeW
+    .copy(_ikUpperW)
+    .addScaledVector(_ikDirDes, Math.cos(hipBend) * l1)
+    .addScaledVector(_ikTmpB, Math.sin(hipBend) * l1);
+
+  // Rotate upper leg quaternion to aim at _ikKneeW
+  _ikDirCur.copy(_ikLowerW).sub(_ikUpperW);
+  const curLenU = _ikDirCur.length();
+  if (curLenU > 1e-4) {
+    _ikDirCur.multiplyScalar(1 / curLenU);
+    _ikTmpC.copy(_ikKneeW).sub(_ikUpperW).normalize();
+    _ikDeltaQ.setFromUnitVectors(_ikDirCur, _ikTmpC);
+    if (blend < 0.999) {
+      _ikTargetDeltaQ.identity().slerp(_ikDeltaQ, blend);
+    } else {
+      _ikTargetDeltaQ.copy(_ikDeltaQ);
+    }
+    leg.upper.parent.getWorldQuaternion(_ikParentQ);
+    _ikAxis.set(0, 0, 0);
+    leg.upper.quaternion.premultiply(_ikParentQ).premultiply(_ikTargetDeltaQ).premultiply(_ikParentQ.invert());
+  }
+
+  // Rotate lower leg quaternion (for child foot rigs) to aim shin towards targetWorld
+  if (!leg.isSiblingFoot) {
+    leg.upper.updateMatrixWorld(true);
+    leg.lower.getWorldPosition(_ikLowerW);
+    leg.foot.getWorldPosition(_ikFootW);
+    _ikDirCur.copy(_ikFootW).sub(_ikLowerW);
+    const curLenL = _ikDirCur.length();
+    _ikTmpC.copy(targetWorld).sub(_ikLowerW);
+    const desLenL = _ikTmpC.length();
+    if (curLenL > 1e-4 && desLenL > 1e-4) {
+      _ikDirCur.multiplyScalar(1 / curLenL);
+      _ikTmpC.multiplyScalar(1 / desLenL);
+      _ikDeltaQ.setFromUnitVectors(_ikDirCur, _ikTmpC);
+      if (blend < 0.999) {
+        _ikTargetDeltaQ.identity().slerp(_ikDeltaQ, blend);
+      } else {
+        _ikTargetDeltaQ.copy(_ikDeltaQ);
+      }
+      leg.lower.parent.getWorldQuaternion(_ikParentQ);
+      leg.lower.quaternion.premultiply(_ikParentQ).premultiply(_ikTargetDeltaQ).premultiply(_ikParentQ.invert());
+    }
+  }
 }
 
 const toolTemplateCache = new Map<HeldItemVisualKind, Promise<THREE.Object3D>>();
@@ -469,6 +666,31 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     clone.updateMatrixWorld(true);
   }
 
+  const isQuaternius = id === 'traveler' || id === 'mascot';
+  const pelvisBone = findFirstObject(clone, isQuaternius ? ['Body', 'Hips'] : ['hips', 'Hips']);
+  const spineBone = findFirstObject(clone, isQuaternius ? ['Torso', 'Abdomen'] : ['chest', 'spine', 'Torso']);
+  const restPelvisLocalY = pelvisBone ? pelvisBone.position.y : 0;
+  const leftLeg = buildLegChain(
+    clone,
+    ['upperlegl', 'UpperLegL'],
+    ['lowerlegl', 'LowerLegL'],
+    ['footl', 'FootL']
+  );
+  const rightLeg = buildLegChain(
+    clone,
+    ['upperlegr', 'UpperLegR'],
+    ['lowerlegr', 'LowerLegR'],
+    ['footr', 'FootR']
+  );
+
+  let breathAction: THREE.AnimationAction | null = null;
+  if (PERF_FLAGS.feat_anim_locomotion_ik && spineBone) {
+    const breathClip = createAdditiveBreathClip(spineBone.name);
+    breathAction = mixer.clipAction(breathClip, clone, THREE.AdditiveAnimationBlendMode);
+    breathAction.setEffectiveWeight(0.55);
+    breathAction.play();
+  }
+
   let currentToolVisual: HeldItemVisualKind | null = null;
   let toolReqSeq = 0;
 
@@ -501,6 +723,27 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
     },
     groundMinY: tpl.groundMinY,
     meshes,
+    locomotion: {
+      pelvisBone,
+      spineBone,
+      restPelvisLocalY,
+      leftLeg,
+      rightLeg,
+      isQuaternius,
+      gaitPhi: 0,
+      prevSpeed: 0,
+      prevYaw: 0,
+      leanPitch: 0,
+      bankRoll: 0,
+      pelvisDrop: 0,
+      lastAppliedPelvisDeltaLocal: 0,
+      lastAppliedFootDeltaL: new THREE.Vector3(),
+      lastAppliedFootDeltaR: new THREE.Vector3(),
+      ikBlend: 1,
+      pendingFootstep: false,
+      maxRecentSlideM: 0,
+      breathAction,
+    },
     setToolVisual,
     triggerAction: (key, duration) => {
       const defDur = key === 'death' ? 1.2 : key === 'hit' ? 0.34 : key === 'pickup' ? 0.38 : 0.42;
@@ -545,7 +788,17 @@ export async function createGltfHeroRig(id: HeroId): Promise<LoadedGltfHero> {
   return rig;
 }
 
-export function stepGltfHero(rig: LoadedGltfHero, dt: number, anim: HeroAnimStateInput): void {
+export function stepGltfHero(
+  rig: LoadedGltfHero,
+  dt: number,
+  anim: HeroAnimStateInput,
+  worldPos?: THREE.Vector3,
+  heroYaw = 0
+): void {
+  const useLocomotionIK = PERF_FLAGS.feat_anim_locomotion_ik;
+  const loco = rig.locomotion;
+  loco.pendingFootstep = false;
+
   if (rig.actionOverride) {
     rig.actionOverride.timer -= dt;
     // Slight procedural forward lunge on chop/slash/cast so even quick hits feel weightier
@@ -562,10 +815,55 @@ export function stepGltfHero(rig: LoadedGltfHero, dt: number, anim: HeroAnimStat
       rig.mixer.update(dt);
       return;
     }
-  } else {
+  } else if (!useLocomotionIK) {
     rig.mount.rotation.x = 0;
   }
 
+  if (!useLocomotionIK) {
+    let targetKey: HeroGltfAnimKey = 'idle';
+    if (anim.rollTimer > 0) {
+      targetKey = 'roll';
+    } else if (!anim.grounded) {
+      targetKey = anim.vy > 1.2 && !anim.isGliding ? 'jump' : 'fall';
+    } else if (anim.isSwimming) {
+      targetKey = anim.speed > 0.4 ? 'walk' : 'idle';
+    } else if (anim.isCrouching && anim.speed < 0.35) {
+      targetKey = 'duck';
+    } else if (anim.speed > 6.2 || (anim.isSprinting && anim.speed > 2.0)) {
+      targetKey = 'run';
+    } else if (anim.speed > 0.25) {
+      targetKey = 'walk';
+    }
+
+    const nextAction = rig.actions[targetKey] ?? rig.actions.idle;
+    if (nextAction) {
+      if (rig.currentKey !== targetKey) {
+        const prevAction = rig.currentKey ? rig.actions[rig.currentKey] : undefined;
+        if (prevAction && prevAction !== nextAction) {
+          nextAction.reset().setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+          prevAction.crossFadeTo(nextAction, 0.16, false);
+        } else {
+          nextAction.reset().play();
+        }
+        rig.currentKey = targetKey;
+      }
+
+      if (targetKey === 'walk') {
+        nextAction.timeScale = THREE.MathUtils.clamp(anim.speed / 4.2, 0.72, 1.55);
+      } else if (targetKey === 'run') {
+        nextAction.timeScale = THREE.MathUtils.clamp(anim.speed / 7.8, 0.85, 1.6);
+      } else if (targetKey === 'roll') {
+        nextAction.timeScale = 1.45;
+      } else {
+        nextAction.timeScale = 1.0;
+      }
+    }
+
+    rig.mixer.update(dt);
+    return;
+  }
+
+  // Advanced phase-synced locomotion + turn banking/pitch + 2-bone stance-locked Leg IK
   let targetKey: HeroGltfAnimKey = 'idle';
   if (anim.rollTimer > 0) {
     targetKey = 'roll';
@@ -575,19 +873,28 @@ export function stepGltfHero(rig: LoadedGltfHero, dt: number, anim: HeroAnimStat
     targetKey = anim.speed > 0.4 ? 'walk' : 'idle';
   } else if (anim.isCrouching && anim.speed < 0.35) {
     targetKey = 'duck';
-  } else if (anim.speed > 6.2 || (anim.isSprinting && anim.speed > 2.0)) {
+  } else if (anim.speed > 3.6 || (anim.isSprinting && anim.speed > 1.8)) {
     targetKey = 'run';
-  } else if (anim.speed > 0.25) {
+  } else if (anim.speed > 0.22) {
     targetKey = 'walk';
   }
 
+  // Track contralateral stance phase offset per rig family (KayKit run offset +0.18, Quaternius symmetric 0)
+  const runPhaseOffset = loco.isQuaternius ? 0.04 : 0.18;
   const nextAction = rig.actions[targetKey] ?? rig.actions.idle;
   if (nextAction) {
     if (rig.currentKey !== targetKey) {
       const prevAction = rig.currentKey ? rig.actions[rig.currentKey] : undefined;
       if (prevAction && prevAction !== nextAction) {
+        const wasLocomotion = rig.currentKey === 'walk' || rig.currentKey === 'run';
+        const isLocomotion = targetKey === 'walk' || targetKey === 'run';
         nextAction.reset().setEffectiveTimeScale(1).setEffectiveWeight(1).play();
-        prevAction.crossFadeTo(nextAction, 0.16, false);
+        if (wasLocomotion && isLocomotion) {
+          const targetDur = Math.max(0.1, nextAction.getClip().duration);
+          const shiftedPhi = (((loco.gaitPhi + (targetKey === 'run' ? runPhaseOffset : -runPhaseOffset)) % 1) + 1) % 1;
+          nextAction.time = shiftedPhi * targetDur;
+        }
+        prevAction.crossFadeTo(nextAction, targetKey === 'idle' ? 0.22 : 0.15, false);
       } else {
         nextAction.reset().play();
       }
@@ -595,9 +902,10 @@ export function stepGltfHero(rig: LoadedGltfHero, dt: number, anim: HeroAnimStat
     }
 
     if (targetKey === 'walk') {
-      nextAction.timeScale = THREE.MathUtils.clamp(anim.speed / 4.2, 0.72, 1.55);
+      // Cruise walk calibrated ~2.5 m/s so feet match clip cadence without speed-skating
+      nextAction.timeScale = clamp(anim.speed / 1.9, 0.85, 1.65);
     } else if (targetKey === 'run') {
-      nextAction.timeScale = THREE.MathUtils.clamp(anim.speed / 7.8, 0.85, 1.6);
+      nextAction.timeScale = clamp(anim.speed / 3.95, 0.95, 1.85);
     } else if (targetKey === 'roll') {
       nextAction.timeScale = 1.45;
     } else {
@@ -605,5 +913,165 @@ export function stepGltfHero(rig: LoadedGltfHero, dt: number, anim: HeroAnimStat
     }
   }
 
+  // Secondary additive breathing scales slightly heavier on stop/idle and softens during high sprints
+  if (loco.breathAction) {
+    const breathWeight = targetKey === 'idle' ? 0.65 : targetKey === 'duck' ? 0.45 : 0.22;
+    loco.breathAction.setEffectiveWeight(breathWeight);
+    loco.breathAction.timeScale = anim.speed > 4.0 ? 1.45 : 1.0;
+  }
+
+  // Undo previous frame procedural bone deltas before mixer.update(dt) so clip hip bounce & foot tracks compose cleanly
+  if (loco.pelvisBone) {
+    loco.pelvisBone.position.y -= loco.lastAppliedPelvisDeltaLocal;
+    loco.lastAppliedPelvisDeltaLocal = 0;
+  }
+  if (loco.leftLeg?.isSiblingFoot) {
+    loco.leftLeg.foot.position.sub(loco.lastAppliedFootDeltaL);
+    loco.lastAppliedFootDeltaL.set(0, 0, 0);
+  }
+  if (loco.rightLeg?.isSiblingFoot) {
+    loco.rightLeg.foot.position.sub(loco.lastAppliedFootDeltaR);
+    loco.lastAppliedFootDeltaR.set(0, 0, 0);
+  }
+
   rig.mixer.update(dt);
+
+  // Secondary momentum lean: forward pitch on acceleration, banking inward during sharp turns
+  const accelHoriz = (anim.speed - loco.prevSpeed) / Math.max(0.008, dt);
+  loco.prevSpeed = anim.speed;
+  const yawDelta = wrapAngle(heroYaw - loco.prevYaw);
+  loco.prevYaw = heroYaw;
+  const turnRate = yawDelta / Math.max(0.008, dt);
+
+  const desiredLeanPitch =
+    anim.grounded && !anim.isSwimming && anim.rollTimer <= 0
+      ? clamp(accelHoriz * 0.012 + (targetKey === 'run' ? 0.085 : 0.025) * clamp(anim.speed / 7.2, 0, 1), -0.10, 0.16)
+      : 0;
+  const desiredBankRoll =
+    anim.grounded && !anim.isSwimming && anim.speed > 1.5
+      ? clamp(turnRate * 0.036 * clamp(anim.speed / 6.0, 0, 1), -0.18, 0.18)
+      : 0;
+
+  loco.leanPitch = damp(loco.leanPitch, desiredLeanPitch, 10, dt);
+  loco.bankRoll = damp(loco.bankRoll, desiredBankRoll, 9, dt);
+  rig.mount.rotation.x = loco.leanPitch;
+  rig.mount.rotation.z = loco.bankRoll;
+
+  // Update normalized cyclic phase + trigger footsteps on true stance transitions
+  if ((targetKey === 'walk' || targetKey === 'run') && nextAction) {
+    const clipDur = Math.max(0.1, nextAction.getClip().duration);
+    loco.gaitPhi = (((nextAction.time / clipDur) % 1) + 1) % 1;
+  }
+
+  const shouldIK =
+    worldPos !== undefined &&
+    anim.grounded &&
+    !anim.isSwimming &&
+    !anim.isCrouching &&
+    anim.rollTimer <= 0 &&
+    !anim.isGliding;
+  loco.ikBlend = damp(loco.ikBlend, shouldIK ? 1 : 0, shouldIK ? 16 : 22, dt);
+
+  if (!worldPos || loco.ikBlend <= 0.01 || (!loco.leftLeg && !loco.rightLeg)) {
+    if (loco.leftLeg) loco.leftLeg.pinActive = false;
+    if (loco.rightLeg) loco.rightLeg.pinActive = false;
+    return;
+  }
+
+  rig.mount.updateMatrixWorld(true);
+  const rootY = worldPos.y;
+  const fwdWorld = _ikTmpA.set(-Math.sin(heroYaw), 0, -Math.cos(heroYaw)).normalize();
+  const stanceThresh = loco.isQuaternius ? 0.11 : 0.19;
+
+  const evalFoot = (leg: HeroLegChain | null, outTarget: THREE.Vector3): number | null => {
+    if (!leg) return null;
+    leg.foot.getWorldPosition(_ikFootW);
+    const localH = _ikFootW.y - rootY;
+    const isStanceNow = localH <= stanceThresh && anim.speed > 0.25;
+
+    if (isStanceNow && !leg.wasStance) {
+      loco.pendingFootstep = true;
+      leg.pinActive = true;
+      leg.pinX = _ikFootW.x;
+      leg.pinZ = _ikFootW.z;
+    } else if (!isStanceNow || anim.speed <= 0.25) {
+      leg.pinActive = false;
+    }
+    leg.wasStance = isStanceNow;
+
+    let targetX = _ikFootW.x;
+    let targetZ = _ikFootW.z;
+    if (leg.pinActive) {
+      const slideD = Math.hypot(leg.pinX - _ikFootW.x, leg.pinZ - _ikFootW.z);
+      const pinStrength = slideD < 0.36 ? 0.96 : clamp((0.58 - slideD) / 0.22, 0, 0.96);
+      if (pinStrength > 0.01) {
+        targetX = THREE.MathUtils.lerp(_ikFootW.x, leg.pinX, pinStrength);
+        targetZ = THREE.MathUtils.lerp(_ikFootW.z, leg.pinZ, pinStrength);
+        if (slideD < 0.36) {
+          const residual = Math.hypot(targetX - leg.pinX, targetZ - leg.pinZ);
+          leg.lastStanceSlideM = residual;
+          if (residual > loco.maxRecentSlideM) loco.maxRecentSlideM = residual;
+        }
+      } else {
+        leg.pinActive = false;
+      }
+    }
+
+    const groundUnderFoot = getWalkableHeight(targetX, targetZ);
+    const stepOffset = Math.max(0, localH - leg.restFootHeight);
+    const targetY = groundUnderFoot + leg.restFootHeight + stepOffset * (isStanceNow ? 0.15 : 1.0);
+    outTarget.set(targetX, targetY, targetZ);
+    return targetY;
+  };
+
+  const lTargetY = evalFoot(loco.leftLeg, _ikEvalL);
+  const rTargetY = evalFoot(loco.rightLeg, _ikEvalR);
+
+  // Drop pelvis cleanly using true parent worldToLocal so scale factors (e.g. 0.01/100 in Quaternius FBX) never overshoot
+  let neededDrop = 0;
+  if (lTargetY !== null) neededDrop = Math.min(neededDrop, lTargetY - loco.leftLeg!.restFootHeight - rootY);
+  if (rTargetY !== null) neededDrop = Math.min(neededDrop, rTargetY - loco.rightLeg!.restFootHeight - rootY);
+  neededDrop = clamp(neededDrop, -0.24, 0.02);
+  loco.pelvisDrop = damp(loco.pelvisDrop, neededDrop, 16, dt);
+
+  if (loco.pelvisBone && loco.pelvisBone.parent && Math.abs(loco.pelvisDrop) > 0.002) {
+    loco.pelvisBone.updateMatrixWorld(true);
+    loco.pelvisBone.getWorldPosition(_ikPelvisW);
+    _ikPelvisDesiredW.set(_ikPelvisW.x, _ikPelvisW.y + loco.pelvisDrop, _ikPelvisW.z);
+    loco.pelvisBone.parent.worldToLocal(_ikPelvisDesiredW);
+    const localDelta = clamp(_ikPelvisDesiredW.y - loco.pelvisBone.position.y, -0.35 / Math.max(0.005, rig.scaleHolder.scale.y), 0.35 / Math.max(0.005, rig.scaleHolder.scale.y));
+    loco.pelvisBone.position.y += localDelta;
+    loco.lastAppliedPelvisDeltaLocal = localDelta;
+  }
+
+  _ikFwdCopy.set(fwdWorld.x, 0, fwdWorld.z);
+  const applySiblingFootTarget = (
+    leg: HeroLegChain,
+    targetW: THREE.Vector3,
+    outAppliedDelta: THREE.Vector3
+  ) => {
+    if (!leg.foot.parent) return;
+    leg.foot.parent.updateMatrixWorld(true);
+    leg.foot.getWorldPosition(_ikSibCurW);
+    const dx = clamp((targetW.x - _ikSibCurW.x) * loco.ikBlend, -0.28, 0.28);
+    const dy = clamp((targetW.y - _ikSibCurW.y) * loco.ikBlend, -0.24, 0.24);
+    const dz = clamp((targetW.z - _ikSibCurW.z) * loco.ikBlend, -0.28, 0.28);
+    _ikPelvisDesiredW.set(_ikSibCurW.x + dx, _ikSibCurW.y + dy, _ikSibCurW.z + dz);
+    leg.foot.parent.worldToLocal(_ikPelvisDesiredW);
+    outAppliedDelta.copy(_ikPelvisDesiredW).sub(leg.foot.position);
+    leg.foot.position.add(outAppliedDelta);
+  };
+
+  if (loco.leftLeg && lTargetY !== null) {
+    solveTwoBoneLegIK(loco.leftLeg, _ikEvalL, _ikFwdCopy, loco.ikBlend);
+    if (loco.leftLeg.isSiblingFoot) {
+      applySiblingFootTarget(loco.leftLeg, _ikEvalL, loco.lastAppliedFootDeltaL);
+    }
+  }
+  if (loco.rightLeg && rTargetY !== null) {
+    solveTwoBoneLegIK(loco.rightLeg, _ikEvalR, _ikFwdCopy, loco.ikBlend);
+    if (loco.rightLeg.isSiblingFoot) {
+      applySiblingFootTarget(loco.rightLeg, _ikEvalR, loco.lastAppliedFootDeltaR);
+    }
+  }
 }

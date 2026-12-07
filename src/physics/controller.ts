@@ -72,11 +72,11 @@ export class HeroController {
   public readonly state: ControllerState;
   public readonly radius = 0.44;
 
-  public walkSpeed = 5.4;
-  public runSpeed = 9.4;
-  public swimSpeed = 4.6;
-  public swimSprintSpeed = 6.2;
-  public crouchSpeed = 3.0;
+  public walkSpeed = PERF_FLAGS.feat_anim_locomotion_ik ? 5.2 : 5.4;
+  public runSpeed = PERF_FLAGS.feat_anim_locomotion_ik ? 7.2 : 9.4;
+  public swimSpeed = PERF_FLAGS.feat_anim_locomotion_ik ? 4.2 : 4.6;
+  public swimSprintSpeed = PERF_FLAGS.feat_anim_locomotion_ik ? 5.8 : 6.2;
+  public crouchSpeed = PERF_FLAGS.feat_anim_locomotion_ik ? 2.5 : 3.0;
   public glideHorizontalSpeed = 8.2;
   public jumpSpeed = 9.6;
   public gravity = -24.5;
