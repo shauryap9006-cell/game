@@ -44,4 +44,4 @@ All external and project-generated models, textures, audio assets, and animation
 | Asset | Source / Method | License |
 |---|---|---|
 | Base hero skeletal clips (`Idle`, `Walking_A`, `Running_A`, `1H_Melee_Attack_Chop`, `Sit_Floor_Idle`, etc.) | Embedded in KayKit & Quaternius hero `.glb` files above | CC0 1.0 Universal (Public Domain) |
-| Procedural sit animations (`BenchSitDown`, `BenchSitIdle`, `BenchStandUp`, `FloorSitDown`, `FloorSitIdle`, `FloorStandUp`) + `AdditiveBreath` | Synthesized per-skeleton via Three.js `QuaternionKeyframeTrack` (`src/characters/gltfHero.ts`) | CC0 1.0 Universal / Project-Original |
+| Procedural sit animations (`BenchSitDown`, `BenchSitIdle`, `BenchStandUp`, `GroundSitDown`, `GroundSitIdle`, `GroundStandUp`) + `AdditiveBreath` | Synthesized per-skeleton via Three.js `QuaternionKeyframeTrack` & `VectorKeyframeTrack` (`src/characters/gltfHero.ts`) | CC0 1.0 Universal / Project-Original |

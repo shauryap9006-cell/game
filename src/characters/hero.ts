@@ -148,13 +148,14 @@ export class HeroCharacter {
       });
   }
 
-  public getLoadedHeroAudit(): Array<{ id: HeroId; groundMinY: number; clips: string[] }> {
-    const out: Array<{ id: HeroId; groundMinY: number; clips: string[] }> = [];
+  public getLoadedHeroAudit(): Array<{ id: HeroId; groundMinY: number; clips: string[]; maxRecentSlideM: number }> {
+    const out: Array<{ id: HeroId; groundMinY: number; clips: string[]; maxRecentSlideM: number }> = [];
     for (const [id, rig] of this.gltfHeroes) {
       out.push({
         id,
         groundMinY: rig.groundMinY,
         clips: Object.keys(rig.actions),
+        maxRecentSlideM: Math.round(rig.locomotion.maxRecentSlideM * 10000) / 10000,
       });
     }
     return out;
